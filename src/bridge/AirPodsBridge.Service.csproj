@@ -1,0 +1,31 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!--
+    AirPodsBridge.Service: a standalone, self-contained port of the WPods LocalSystem background service.
+    It exposes the AirPods AAP channel (L2CAP PSM 0x1001) over a named pipe for the ntpodsd Rust daemon,
+    running the Bluetooth adapter through the in-box WinUSB driver + Microsoft-signed usbip-win2 (no Test Mode).
+
+    This project is intentionally independent of refs/wpods/Directory.Build.props and refs/wpods/global.json so
+    it builds with whatever .NET SDK is installed locally.
+  -->
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <AssemblyName>AirPodsBridge.Service</AssemblyName>
+    <RootNamespace>AirPodsBridge.Service</RootNamespace>
+    <PlatformTarget>x64</PlatformTarget>
+    <RuntimeIdentifier>win-x64</RuntimeIdentifier>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <LangVersion>latest</LangVersion>
+    <Version>1.0.0</Version>
+    <!-- Keep the build honest: no warning may slip through (matches the upstream project's policy). -->
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+    <SatelliteResourceLanguages>en</SatelliteResourceLanguages>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="System.ServiceProcess.ServiceController" Version="10.0.0" />
+  </ItemGroup>
+</Project>

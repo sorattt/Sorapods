@@ -1,0 +1,24 @@
+# Build outputs
+dist/
+/NTPods.exe
+**/bin/
+**/obj/
+**/target/
+
+# Third-party installers & upstream reference clones (keep refs/SURVEY.md)
+deps/*.exe
+deps/*.msi
+refs/ntpods/
+refs/wpods/
+
+# Logs, IDE & temporary files
+*.log
+*.pdb
+*.tmp
+*.user
+*.suo
+.vs/
+.vscode/
+*.swp
+Thumbs.db
+Desktop.ini
