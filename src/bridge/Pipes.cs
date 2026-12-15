@@ -360,7 +360,18 @@ internal sealed class StatusPipeServer(Engine engine)
                     case Protocol.SetSharedRouting when n == 10:
                         ulong address = BinaryPrimitives.ReadUInt64LittleEndian(buffer.AsSpan(1));
                         if (address is > 0 and <= 0xFFFFFFFFFFFF && buffer[9] <= 1)
-                            engine.SetSharedRouting(pipe, buffer[9] == 1 ? address : 0);
+                            engine.SetSharedRouting(pipe, address, enabled: buffer[9] == 1);
+                        break;
+                    case Protocol.RestartA2dp when n is 9 or 10:
+                        ulong restartAddress = BinaryPrimitives.ReadUInt64LittleEndian(buffer.AsSpan(1));
+                        bool forceBounce = n == 9 || buffer[9] != 0;
+                        if (restartAddress is > 0 and <= 0xFFFFFFFFFFFF && (n == 9 || buffer[9] <= 1))
+                            engine.RestartA2dp(restartAddress, forceBounce);
+                        break;
+                    case Protocol.SetPeerAudioHold when n == 10:
+                        ulong holdAddress = BinaryPrimitives.ReadUInt64LittleEndian(buffer.AsSpan(1));
+                        if (holdAddress is > 0 and <= 0xFFFFFFFFFFFF && buffer[9] <= 2)
+                            engine.SetPeerAudioHold(pipe, holdAddress, buffer[9]);
                         break;
                 }
             }
@@ -371,7 +382,7 @@ internal sealed class StatusPipeServer(Engine engine)
             {
                 _clients.Remove(pipe);
             }
-            engine.SetSharedRouting(pipe, 0);
+            engine.ClearSharedRoutingClient(pipe);
         }
     }
 }

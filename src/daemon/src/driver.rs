@@ -444,10 +444,21 @@ impl Driver {
                 )
             })
             .map(|err| {
-                crate::log(&format!(
-                    "driver/connect: handshake wrote {written}/{} bytes, ack err={err}",
-                    handshake.len()
-                ));
+                static NO_LINK_STREAK: AtomicU32 = AtomicU32::new(0);
+                if err == 1167 {
+                    let count = NO_LINK_STREAK.fetch_add(1, Ordering::Relaxed) + 1;
+                    if count == 1 || count % 15 == 0 {
+                        crate::log(&format!(
+                            "driver/connect: waiting for ACL link (err=1167, attempt #{count})"
+                        ));
+                    }
+                } else {
+                    NO_LINK_STREAK.store(0, Ordering::Relaxed);
+                    crate::log(&format!(
+                        "driver/connect: handshake wrote {written}/{} bytes, ack err={err}",
+                        handshake.len()
+                    ));
+                }
                 err
             })
         })();
@@ -464,7 +475,9 @@ impl Driver {
             }
         };
         if err != 0 {
-            crate::log(&format!("driver/connect: bridge refused channel, err={err}"));
+            if err != 1167 {
+                crate::log(&format!("driver/connect: bridge refused channel, err={err}"));
+            }
             unsafe {
                 CloseHandle(event);
                 CloseHandle(h);
@@ -626,6 +639,21 @@ impl BridgeService {
         self.write_msg(&encode_shared_routing(mac, enabled))
     }
 
+    /// Ask `AirPodsBridgeService` to wake a peer-suspended/inactive A2DP stream
+    /// (`force_bounce = false`, AVDTP START only) or fully bounce an active stream
+    /// (`force_bounce = true`, AVDTP SUSPEND -> START) via `0x2B + u64 LE + u8`.
+    pub fn restart_a2dp(&self, mac: u64, force_bounce: bool) -> bool {
+        self.write_msg(&encode_restart_a2dp(mac, force_bounce))
+    }
+
+    /// Inform `AirPodsBridgeService` whether the confirmed dual-host peer currently
+    /// owns routing (`0x2C + u64 LE + u8 mode`: 1 = hold raw Windows AVDTP START
+    /// for AAP Claim; 2 = PC owns, stop holding without auto-starting; 0 = off and
+    /// release any held stream).
+    pub fn set_peer_audio_hold(&self, mac: u64, mode: u8) -> bool {
+        self.write_msg(&encode_peer_audio_hold(mac, mode))
+    }
+
     fn write_msg(&self, msg: &[u8]) -> bool {
         let handle = self.handle.lock().unwrap().clone();
         let Some(h) = handle else {
@@ -671,6 +699,24 @@ fn encode_shared_routing(mac: u64, enabled: bool) -> [u8; 10] {
     out[1..9].copy_from_slice(&mac.to_le_bytes());
     out[9] = enabled as u8;
     out
+}
+
+/// Wire encoding of `Protocol.RestartA2dp` (`0x2B + u64 LE + u8 forceBounce`) on `AirPodsBridge.Service`.
+pub(crate) fn encode_restart_a2dp(mac: u64, force_bounce: bool) -> [u8; 10] {
+    let mut msg = [0u8; 10];
+    msg[0] = 0x2b;
+    msg[1..9].copy_from_slice(&mac.to_le_bytes());
+    msg[9] = force_bounce as u8;
+    msg
+}
+
+/// Wire encoding of `Protocol.SetPeerAudioHold` (`0x2C + u64 LE + u8 mode`) on `AirPodsBridge.Service`.
+pub(crate) fn encode_peer_audio_hold(mac: u64, mode: u8) -> [u8; 10] {
+    let mut msg = [0u8; 10];
+    msg[0] = 0x2c;
+    msg[1..9].copy_from_slice(&mac.to_le_bytes());
+    msg[9] = mode;
+    msg
 }
 
 #[test]
@@ -828,5 +874,27 @@ mod tests {
     fn set_low_latency_encodes_0x29_plus_flag() {
         assert_eq!(encode_set_low_latency(true), [0x29, 1]);
         assert_eq!(encode_set_low_latency(false), [0x29, 0]);
+    }
+
+    #[test]
+    fn restart_a2dp_encodes_0x2b_plus_le_mac_and_mode() {
+        let mac: u64 = 0x740EA472A516;
+        for force_bounce in [false, true] {
+            let msg = encode_restart_a2dp(mac, force_bounce);
+            assert_eq!(msg[0], 0x2b);
+            assert_eq!(&msg[1..9], &mac.to_le_bytes());
+            assert_eq!(msg[9], force_bounce as u8);
+        }
+    }
+
+    #[test]
+    fn peer_audio_hold_encodes_0x2c_plus_le_mac_and_mode() {
+        let mac: u64 = 0x740EA472A516;
+        for mode in [0u8, 1, 2] {
+            let msg = encode_peer_audio_hold(mac, mode);
+            assert_eq!(msg[0], 0x2c);
+            assert_eq!(&msg[1..9], &mac.to_le_bytes());
+            assert_eq!(msg[9], mode);
+        }
     }
 }

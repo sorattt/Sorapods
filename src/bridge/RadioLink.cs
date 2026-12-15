@@ -43,6 +43,12 @@ internal sealed class RadioLink : IDisposable
     private readonly byte _aclIn;
     private readonly byte _aclOut;
     private readonly List<Thread> _workers = [];
+    private readonly Lock _hwReadLock = new();
+    private Thread? _eventHwReader;
+    private Thread? _aclHwReader;
+    private volatile int _eventHwError;
+    private volatile int _aclHwError;
+    private volatile bool _stopping;
     private int _lost;
 
     public RadioLink(TcpClient client, WinUsbDevice device, HciProxy hci)
@@ -241,8 +247,15 @@ internal sealed class RadioLink : IDisposable
                     return;
                 }
                 u.Cancelled = true;
+                // HCI IN pipes (events and ACL IN) run on dedicated hardware reader threads so synthetic
+                // proxy completions never block behind WinUsb_ReadPipe; cancelling Windows' URB simply wakes
+                // its waiter without aborting (and risking losing) an in-flight controller transfer.
+                if (u.Pipe == _eventPipe || u.Pipe == _aclIn)
+                {
+                    _hci.WakeInWaiters();
+                }
                 // Only while this transfer runs (Completed is set before the pipe's next one starts).
-                if (u.Running && u.Pipe != 0 && _device.TryGetPipeInterface(u.Pipe, out nint iface))
+                else if (u.Running && u.Pipe != 0 && _device.TryGetPipeInterface(u.Pipe, out nint iface))
                 {
                     WinUsbDevice.Abort(iface, u.Pipe);
                 }
@@ -429,6 +442,10 @@ internal sealed class RadioLink : IDisposable
             {
                 Log.Info("radio", $"own signaling packet written: {Convert.ToHexString(fragment)} ({got} bytes)");
             }
+            else if (fragment.Length <= 16 && _hci.IsAvdtpSignalingPacket(fragment))
+            {
+                Log.Info("radio", $"own AVDTP packet written: {Convert.ToHexString(fragment)} ({got} bytes)");
+            }
         }
         return true;
     }
@@ -509,38 +526,86 @@ internal sealed class RadioLink : IDisposable
         }
     }
 
-    // Events and ACL data go through the proxy: Windows gets what it queued, and while nothing is queued (only our own
-    // traffic arrived) the device is read again, so Windows' request stays pending.
-    private (int Status, uint Got, byte[] Data, bool Taken, bool Ended) ReadIn(byte pipe, nint iface, Urb u)
+    // Dedicated hardware reader threads for HCI events (0x81) and ACL IN (0x82), started lazily on Windows' first IN
+    // URB so boot/enumeration ordering stays identical while synthetic proxy packets (completed-packet events for
+    // dropped media, answered AVDTP commands) wake Windows immediately without waiting behind WinUsb_ReadPipe.
+    private void EnsureHardwareReader(byte pipe, nint iface, bool events, int firstLength)
     {
-        var buffer = new byte[u.Length];
-        bool events = pipe == _eventPipe;
-        bool hci = events || pipe == _aclIn;
-        var read = hci ? new byte[u.Length] : buffer;
-        while (true)
+        if ((events ? Volatile.Read(ref _eventHwReader) : Volatile.Read(ref _aclHwReader)) is not null)
         {
-            if (hci)
+            return;
+        }
+        lock (_hwReadLock)
+        {
+            if ((events ? _eventHwReader : _aclHwReader) is not null)
             {
-                // A cancelled transfer takes nothing: what is queued stays for Windows' next one.
-                if (u.Cancelled)
-                {
-                    return (UsbIp.ECONNRESET, 0, [], false, false);
-                }
-                int queued = _hci.Take(events, buffer, out bool ended);
-                if (queued > 0)
-                {
-                    return (0, (uint)queued, buffer[..queued], true, ended);
-                }
+                return;
+            }
+            int bufferSize = Math.Max(firstLength, events ? 260 : 1028);
+            var t = new Thread(() => ReadHardwareIn(pipe, iface, events, bufferSize))
+            {
+                IsBackground = true,
+                Name = $"hw {pipe:X2}",
+                Priority = ThreadPriority.AboveNormal,
+            };
+            if (events)
+            {
+                _eventHwReader = t;
+            }
+            else
+            {
+                _aclHwReader = t;
+            }
+            lock (_workers)
+            {
+                _workers.Add(t);
+            }
+            t.Start();
+        }
+    }
+
+    private void ReadHardwareIn(byte pipe, nint iface, bool events, int bufferSize)
+    {
+        var read = new byte[bufferSize];
+        while (!_stopping)
+        {
+            if (_hci.QueuedChunks(events) >= 512)
+            {
+                Thread.Sleep(5);
+                continue;
             }
             int error = _device.Read(iface, pipe, read, out uint got);
             if (error != 0)
             {
-                NoteError(error);
-                return (UsbIp.Errno(error), 0, [], false, false);
+                if (_stopping)
+                {
+                    return;
+                }
+                if (error == WinUsbDevice.ErrorAborted)
+                {
+                    continue;
+                }
+                if (WinUsbDevice.IsDeviceLost(error))
+                {
+                    NoteError(error);
+                    if (events)
+                    {
+                        _eventHwError = error;
+                    }
+                    else
+                    {
+                        _aclHwError = error;
+                    }
+                    _hci.WakeInWaiters();
+                    return;
+                }
+                Log.Warn("radio", $"pipe 0x{pipe:X2} read failed (Win32 error {error}), retrying");
+                Thread.Sleep(10);
+                continue;
             }
-            if (!hci)
+            if (got == 0)
             {
-                return (0, got, buffer[..(int)got], false, false);
+                continue;
             }
             if (events)
             {
@@ -552,6 +617,42 @@ internal sealed class RadioLink : IDisposable
                 _hci.FeedAcl(read.AsSpan(0, (int)got));
             }
         }
+    }
+
+    // Events and ACL data go through the proxy: dedicated hardware reader threads feed HciProxy continuously, and
+    // Windows' IN requests wait on HciProxy's queues so both real controller traffic and synthetic completions wake
+    // Windows at once.
+    private (int Status, uint Got, byte[] Data, bool Taken, bool Ended) ReadIn(byte pipe, nint iface, Urb u)
+    {
+        var buffer = new byte[u.Length];
+        bool events = pipe == _eventPipe;
+        bool hci = events || pipe == _aclIn;
+        if (hci)
+        {
+            EnsureHardwareReader(pipe, iface, events, (int)u.Length);
+            int queued = _hci.TakeOrWait(
+                events,
+                buffer,
+                () => u.Cancelled || _stopping || (events ? _eventHwError : _aclHwError) != 0,
+                out bool ended);
+            if (queued > 0)
+            {
+                return (0, (uint)queued, buffer[..queued], true, ended);
+            }
+            if (u.Cancelled || _stopping)
+            {
+                return (UsbIp.ECONNRESET, 0, [], false, false);
+            }
+            int hwErr = events ? _eventHwError : _aclHwError;
+            return (hwErr != 0 ? UsbIp.Errno(hwErr) : UsbIp.ECONNRESET, 0, [], false, false);
+        }
+        int error = _device.Read(iface, pipe, buffer, out uint got);
+        if (error != 0)
+        {
+            NoteError(error);
+            return (UsbIp.Errno(error), 0, [], false, false);
+        }
+        return (0, got, buffer[..(int)got], false, false);
     }
 
     private void NoteError(int error)
@@ -1184,6 +1285,8 @@ internal sealed class RadioLink : IDisposable
 
     private void Stop()
     {
+        _stopping = true;
+        _hci.WakeInWaiters();
         _client.Dispose();
         lock (_isoLock)
         {
@@ -1208,6 +1311,13 @@ internal sealed class RadioLink : IDisposable
         foreach (byte pipe in _queues.Keys)
         {
             if (pipe != 0 && _device.TryGetPipeInterface(pipe, out nint iface))
+            {
+                WinUsbDevice.Abort(iface, pipe);
+            }
+        }
+        foreach (byte pipe in (ReadOnlySpan<byte>)[_eventPipe, _aclIn])
+        {
+            if (_device.TryGetPipeInterface(pipe, out nint iface))
             {
                 WinUsbDevice.Abort(iface, pipe);
             }

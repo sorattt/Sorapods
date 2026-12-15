@@ -66,7 +66,7 @@ pub fn watch_nearby(
             let _ = watcher.Stop();
             scanning = false;
         }
-        std::thread::sleep(std::time::Duration::from_millis(500));
+        std::thread::sleep(std::time::Duration::from_millis(100));
     }
 }
 

@@ -67,6 +67,30 @@ pub struct Session {
     both_connected: bool,
     early_source: Option<([u8; 13], Instant)>,
     local_plays: bool,
+    peer_plays: bool,
+    /// Host table (0x2E) explicitly shifted HOST_PLAYS (bit 1) from this PC to
+    /// the peer while both remain 02-connected. Lets us send the phone-first
+    /// 0x14 priority list immediately instead of waiting ~1.1 s for 0x0E Remote.
+    peer_handoff: bool,
+    /// When `peer_handoff` was set, so an aborted phone handoff that stalls in
+    /// Idle without ever reaching Remote expires automatically after 3 s.
+    peer_handoff_at: Option<Instant>,
+    /// PC actively claimed audio (in Idle, or acknowledged by 0x2E flipping
+    /// HOST_PLAYS to this PC while both remain 02-connected). Lets us send the
+    /// PC-first 0x14 priority list immediately instead of waiting for 0x0E Local.
+    local_handoff: bool,
+    /// Timestamp of the last 0x0E transition to Source::Local, used to filter
+    /// stale pre-Local 0x2E echoes arriving before 0x2E catches up to PC.
+    local_source_at: Option<Instant>,
+    /// True once 0x2E has reported local_plays == true since Source::Local.
+    local_seen_in_hosts: bool,
+    /// Timestamp of the last 0x0E transition to Source::Idle, so stuck-claim
+    /// recovery waits 1.2 s after entering Idle rather than firing mid-handoff.
+    idle_since: Option<Instant>,
+    /// Set when a brief (< 3 s) non-call phone interruption ends into Idle, so
+    /// an uninterrupted PC stream (e.g. a game whose PeerA2dpHeld was set) can
+    /// wake once after 1.5 s of Idle without disturbing normal pause/claim rules.
+    brief_remote_idle: Option<Instant>,
     /// Until an actual source or new playback arrives, do not infer PC
     /// ownership from the initial (often stale) 0x2E table on a silent join.
     preconnected: bool,
@@ -80,6 +104,7 @@ pub struct Session {
     silent: u8,
     armed: bool,
     last_claim: Option<Instant>,
+    claim_recovery_sent: bool,
     awaiting_local: bool,
 }
 
@@ -88,8 +113,81 @@ impl Session {
         self.pair.is_some()
     }
 
+    pub fn confirmed(&self) -> bool {
+        self.confirmed
+    }
+
+    /// True while a confirmed dual-host pair currently gives audio priority to
+    /// the peer (phone) rather than this PC — meaning Windows' raw AVDTP START
+    /// should be held locally until our AAP Claim + priority list runs first.
+    pub fn should_hold_windows_start(&self, pull: bool, mic: bool) -> bool {
+        if !self.confirmed || !pull || mic {
+            return false;
+        }
+        match self.source {
+            Source::Local => false,
+            Source::Remote { .. } => true,
+            Source::Idle | Source::Unknown => {
+                self.peer_handoff
+                    || self.preconnected
+                    || (self.peer_plays && !self.local_plays)
+            }
+        }
+    }
+
     pub fn remote(&self) -> bool {
         matches!(self.source, Source::Remote { .. })
+    }
+
+    pub fn is_idle(&self) -> bool {
+        self.source == Source::Idle
+    }
+
+    pub fn is_local(&self) -> bool {
+        self.source == Source::Local
+    }
+
+    pub fn local_handoff(&self) -> bool {
+        self.local_handoff
+    }
+
+    pub fn local_plays_only(&self) -> bool {
+        self.local_plays && !self.peer_plays
+    }
+
+    /// True while a recent non-call PC playback claim is still awaiting AirPods
+    /// `Source::Local` confirmation, used to wake a peer-held A2DP stream right
+    /// as the AirPods flip `0x2E` to PC or leave `Remote` into `Idle`.
+    pub fn has_recent_claim(&self, now: Instant) -> bool {
+        self.confirmed
+            && !self.preconnected
+            && self.source != Source::Remote { call: true }
+            && self
+                .last_claim
+                .is_some_and(|t| now.saturating_duration_since(t) < Duration::from_secs(5))
+    }
+
+    /// True when a `0x2E` host-table update should wake a peer-held A2DP stream:
+    /// requires a recent PC claim, PC owning HOST_PLAYS, and the phone no longer
+    /// actively streaming (`!remote()`), so we never slam AVDTP START into an
+    /// active remote stream before the phone releases audio.
+    pub fn should_wake_a2dp_on_hosts(
+        &self,
+        prev_local_handoff: bool,
+        prev_local_plays_only: bool,
+        now: Instant,
+    ) -> bool {
+        !self.is_local()
+            && !self.remote()
+            && self.local_plays_only()
+            && self.has_recent_claim(now)
+            && (!prev_local_handoff || !prev_local_plays_only)
+    }
+
+    /// True when a `0x0E` source transition from `Remote` to `Idle` should wake
+    /// a peer-held A2DP stream after a recent PC playback claim.
+    pub fn should_wake_a2dp_on_idle(&self, prev_remote: bool, now: Instant) -> bool {
+        prev_remote && self.is_idle() && self.has_recent_claim(now)
     }
 
     // Only a recent PC claim made under phone protection can re-arm the
@@ -100,11 +198,78 @@ impl Session {
         }
         self.awaiting_local = false;
         self.confirmed && self.last_claim.is_some_and(|at|
-            now.saturating_duration_since(at) < Duration::from_secs(2))
+            now.saturating_duration_since(at) < Duration::from_secs(5))
     }
 
     pub fn holds_player(&self, key: Instant) -> bool {
         self.taken == Some(key) || self.resume.is_some_and(|(_, start)| start == key)
+    }
+
+    /// Fires at most once per PC playback claim when the PC stays audible while
+    /// the AirPods remain stuck in `Source::Idle` past 1.2 s after both the
+    /// claim and entering Idle (preventing spurious bounces mid-Remote->Idle).
+    pub fn take_stuck_claim_recovery(
+        &mut self,
+        now: Instant,
+        audible: bool,
+        mic: bool,
+        pull: bool,
+    ) -> bool {
+        if !self.confirmed
+            || !pull
+            || mic
+            || !audible
+            || self.audible < 2
+            || self.source != Source::Idle
+            || self.peer_handoff
+            || self.claim_recovery_sent
+        {
+            return false;
+        }
+        let reference = match (self.last_claim, self.idle_since) {
+            (Some(claim), Some(idle)) => claim.max(idle),
+            (Some(claim), None) => claim,
+            _ => return false,
+        };
+        let elapsed = now.saturating_duration_since(reference);
+        if elapsed < Duration::from_millis(1200) || elapsed >= Duration::from_secs(8) {
+            return false;
+        }
+        self.claim_recovery_sent = true;
+        self.local_handoff = true;
+        true
+    }
+
+    /// Fires at most once after a brief (< 3 s) non-call phone interruption
+    /// ends into `Source::Idle` and stays Idle for 1.5 s while PC audio is
+    /// still continuously audible (e.g. a game muted by `PeerA2dpHeld`).
+    pub fn take_brief_remote_wake(
+        &mut self,
+        now: Instant,
+        audible: bool,
+        mic: bool,
+        pull: bool,
+    ) -> bool {
+        let Some(idle_at) = self.brief_remote_idle else {
+            return false;
+        };
+        if self.source != Source::Idle || now.saturating_duration_since(idle_at) >= Duration::from_secs(8) {
+            self.brief_remote_idle = None;
+            return false;
+        }
+        if !self.confirmed
+            || !pull
+            || mic
+            || !audible
+            || self.audible < 2
+            || self.peer_handoff
+            || now.saturating_duration_since(idle_at) < Duration::from_millis(1500)
+        {
+            return false;
+        }
+        self.brief_remote_idle = None;
+        self.local_handoff = true;
+        true
     }
 
     // 0x2E lists addresses in network order. Require exactly one known
@@ -120,14 +285,14 @@ impl Session {
         let mut locals = hosts.iter().filter(|h| radios.contains(&h.0));
         let mut others = hosts.iter().filter(|h| !radios.contains(&h.0));
         let pair = match (locals.next(), others.next()) {
-            (Some(&(local, [a @ (1 | 2), flags])), Some(&(peer, [b @ (1 | 2), _])))
+            (Some(&(local, [a @ (1 | 2), local_flags])), Some(&(peer, [b @ (1 | 2), peer_flags])))
                 if hosts.len() == 2 && local != 0 && peer != 0 =>
             {
-                Some((local, peer, flags, a == 2 && b == 2))
+                Some((local, peer, local_flags, peer_flags, a == 2 && b == 2))
             }
             _ => None,
         };
-        let addresses = pair.map(|(a, b, _, _)| (a, b));
+        let addresses = pair.map(|(a, b, _, _, _)| (a, b));
         if self.pair != addresses {
             #[cfg(not(test))]
             if self.pair.is_some() {
@@ -136,18 +301,29 @@ impl Session {
             self.pair = addresses;
             self.awaiting_local = false;
             self.confirmed = false;
+            self.local_plays = false;
+            self.peer_plays = false;
+            self.peer_handoff = false;
+            self.peer_handoff_at = None;
+            self.local_handoff = false;
+            self.local_source_at = None;
+            self.local_seen_in_hosts = false;
+            self.idle_since = None;
+            self.brief_remote_idle = None;
+            self.claim_recovery_sent = false;
             self.last_list = None;
+            self.lists = 0;
             self.source = Source::Unknown;
             self.taken = None;
             self.resume = None;
             self.pause_attempted = false;
             #[cfg(not(test))]
-            if pair.is_some_and(|p| !p.3) {
+            if pair.is_some_and(|p| !p.4) {
                 log("routing: peer pending, awaiting audio source or connected table");
             }
         }
-        self.both_connected = pair.is_some_and(|p| p.3);
-        let (_, _, flags, connected) = pair?;
+        self.both_connected = pair.is_some_and(|p| p.4);
+        let (_, _, local_flags, peer_flags, connected) = pair?;
         if connected && !self.confirmed {
             self.confirmed = true;
             #[cfg(not(test))]
@@ -165,10 +341,76 @@ impl Session {
                 self.source(&packet, now);
             }
         }
-        self.local_plays = flags & 2 != 0;
+        let prev_local_plays = self.local_plays;
+        let prev_peer_plays = self.peer_plays;
+        let local_plays = local_flags & 2 != 0;
+        let peer_plays = peer_flags & 2 != 0;
+        self.local_plays = local_plays;
+        self.peer_plays = peer_plays;
+
+        if connected {
+            if local_plays && !peer_plays {
+                self.peer_handoff = false;
+                self.peer_handoff_at = None;
+                self.local_seen_in_hosts = true;
+                let recent_pc_claim = !self.preconnected
+                    && self.source != Source::Remote { call: true }
+                    && self
+                        .last_claim
+                        .is_some_and(|t| now.saturating_duration_since(t) < Duration::from_secs(5));
+                if recent_pc_claim && self.source != Source::Local && !self.local_handoff {
+                    self.local_handoff = true;
+                    #[cfg(not(test))]
+                    log("routing: local playback flag in host table after claim — advancing PC priority");
+                }
+            } else if peer_plays && !local_plays {
+                // Only advance phone priority on a genuine HOST_PLAYS ownership
+                // shift (e.g. phone=[02 03], PC=[02 05]), never on an idle list
+                // reorder where PC still holds HOST_PLAYS (02 07), during an
+                // unacknowledged PC claim in flight, or on a stale pre-Local
+                // echo right after 0x0E Local before 0x2E has caught up.
+                let flipped_to_peer = prev_local_plays || !prev_peer_plays;
+                let peer_claiming_transition =
+                    (peer_flags & 0x06) == 0x02 && (local_flags & 0x06) == 0x04;
+                let pc_claim_inflight = self.source != Source::Local
+                    && self
+                        .last_claim
+                        .is_some_and(|t| now.saturating_duration_since(t) < Duration::from_secs(1));
+                let stale_local_echo = self.source == Source::Local
+                    && !self.local_seen_in_hosts
+                    && !flipped_to_peer
+                    && self
+                        .local_source_at
+                        .is_some_and(|t| now.saturating_duration_since(t) < Duration::from_millis(1500));
+                if (flipped_to_peer || peer_claiming_transition)
+                    && !pc_claim_inflight
+                    && !stale_local_echo
+                {
+                    self.local_handoff = false;
+                    self.brief_remote_idle = None;
+                    if !self.peer_handoff {
+                        self.peer_handoff = true;
+                        self.peer_handoff_at = Some(now);
+                        #[cfg(not(test))]
+                        log("routing: peer playback flag in host table — advancing phone priority");
+                    }
+                    // Keep an uninterrupted PC stream from sending Claim during
+                    // the 0x2E -> Idle -> Remote transition window.
+                    if self.audible > 0 || self.source == Source::Local {
+                        self.armed = false;
+                        self.preconnected = false;
+                        self.silent = 0;
+                    }
+                }
+            }
+        } else {
+            self.peer_handoff = false;
+            self.peer_handoff_at = None;
+            self.local_handoff = false;
+        }
         // Status 01 alone cannot prove dual connectivity. Only list a pair
         // when both entries are 02, even if 0x0E confirms a remote source.
-        self.priority(now, flags & 1 != 0)
+        self.priority(now, local_flags & 1 != 0)
     }
 
     // On Pro 1 the host table can stop changing while the actual audio source
@@ -179,8 +421,12 @@ impl Session {
             return None;
         }
         let local_first = match self.source {
-            Source::Local => true,
+            Source::Remote { call: true } => false,
+            Source::Remote { .. } if self.local_handoff => true,
             Source::Remote { .. } => false,
+            _ if self.peer_handoff => false,
+            _ if self.local_handoff => true,
+            Source::Local => true,
             Source::Idle | Source::Unknown if self.preconnected => false,
             Source::Idle => self
                 .last_list
@@ -230,6 +476,12 @@ impl Session {
         if next == self.source {
             return;
         }
+        // Each firmware-confirmed Local / Remote turn gets a fresh per-turn
+        // 0x14 retry budget while preserving the 8-send flood cap within any
+        // single unconfirmed turn.
+        if matches!(next, Source::Local | Source::Remote { .. }) {
+            self.lists = 0;
+        }
         // A peer 0x0E report can prove ownership of the stream even when the
         // last 0x2E table reads 02/01, which is what keeps pause/call
         // protection and player recovery working. But once no peer source is
@@ -248,9 +500,33 @@ impl Session {
         // across that bounce, but let a phone handoff start a new session.
         if matches!(next, Source::Remote { .. }) {
             self.last_claim = None;
+            self.claim_recovery_sent = false;
+            self.peer_handoff = false;
+            self.peer_handoff_at = None;
+            self.local_handoff = false;
+            self.local_source_at = None;
+            self.local_seen_in_hosts = false;
+            self.idle_since = None;
+            self.brief_remote_idle = None;
         }
         if next == Source::Local {
             self.preconnected = false;
+            self.peer_handoff = false;
+            self.peer_handoff_at = None;
+            self.local_handoff = false;
+            self.claim_recovery_sent = false;
+            self.local_source_at = Some(now);
+            self.local_seen_in_hosts = self.local_plays;
+            self.idle_since = None;
+            self.brief_remote_idle = None;
+        }
+        if next == Source::Idle {
+            self.local_source_at = None;
+            self.local_seen_in_hosts = false;
+            self.idle_since = Some(now);
+            if self.remote() && self.has_recent_claim(now) {
+                self.local_handoff = true;
+            }
         }
         match next {
             Source::Remote { .. } => {
@@ -291,6 +567,11 @@ impl Session {
                     {
                         self.resume = Some((now, start));
                     }
+                    if matches!(self.source, Source::Remote { call: false })
+                        && now.saturating_duration_since(start) < Duration::from_secs(3)
+                    {
+                        self.brief_remote_idle = Some(now);
+                    }
                 }
             }
             _ => {
@@ -308,6 +589,14 @@ impl Session {
         self.audible = 0;
         self.silent = 0;
         self.last_claim = None;
+        self.claim_recovery_sent = false;
+        self.peer_handoff = false;
+        self.peer_handoff_at = None;
+        self.local_handoff = false;
+        self.local_source_at = None;
+        self.local_seen_in_hosts = false;
+        self.idle_since = None;
+        self.brief_remote_idle = None;
         self.armed = !self.remote();
         self.preconnected = !self.remote();
         self.resume = None;
@@ -324,13 +613,24 @@ impl Session {
         mic: bool,
         pull: bool,
     ) -> Action {
+        if self.peer_handoff
+            && self.source == Source::Idle
+            && self
+                .peer_handoff_at
+                .is_some_and(|at| now.saturating_duration_since(at) >= Duration::from_secs(3))
+        {
+            self.peer_handoff = false;
+            self.peer_handoff_at = None;
+        }
         if audible {
             self.silent = 0;
             self.audible = self.audible.saturating_add(1);
         } else {
             self.audible = 0;
             self.silent = self.silent.saturating_add(1);
-            if self.silent >= 3 && !playing {
+            if self.silent >= 3
+                && (!playing || (self.source == Source::Idle && !self.peer_handoff && self.silent >= 8))
+            {
                 self.armed = true;
             }
         }
@@ -367,7 +667,14 @@ impl Session {
                 }
                 self.awaiting_local = self.remote();
                 self.last_claim = Some(now);
+                self.claim_recovery_sent = false;
                 self.preconnected = false;
+                self.peer_handoff = false;
+                self.peer_handoff_at = None;
+                self.brief_remote_idle = None;
+                if !self.remote() {
+                    self.local_handoff = true;
+                }
                 return Action::Claim;
             }
         }

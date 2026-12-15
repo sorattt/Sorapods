@@ -1,6 +1,8 @@
-//! 开盖在仓预连接的行为测试。
+//! 开盖在仓与出仓预连接的行为测试。
 //!
-//! 接口契约：`observe` 返回是否“新发起”一次连接；`failed` 通知上一次连接超时。
+//! 接口契约：`observe` 仅在确认“已出仓”（`!both_in_case` 且至少一只非充电耳机
+//! 上报电量）时返回 `true`，在“开盖仍在仓”（`both_in_case == true`）阶段绝不
+//! 抢连，避免 PC 占住 Slot #1 阻断 iPhone 自动回连。
 //! 本文件自带 fixture，不依赖 `preconnect.rs` 内其他测试模块的辅助函数。
 
 use super::*;
@@ -12,7 +14,7 @@ fn at_ms(t: Instant, ms: u64) -> Instant {
     t + Duration::from_millis(ms)
 }
 
-/// 开盖、两耳都在仓，仓电量与左耳电量均有效。
+/// 开盖、两耳都在仓，仓电量与两耳电量均有效。
 fn lid_open_in_case() -> ProximityData {
     ProximityData {
         model_id: MODEL,
@@ -25,7 +27,7 @@ fn lid_open_in_case() -> ProximityData {
     }
 }
 
-/// 合盖、两耳在仓；电量同样有效，用来证明触发条件是开盖。
+/// 合盖、两耳在仓；电量同样有效。
 fn lid_closed_in_case() -> ProximityData {
     ProximityData {
         lid_open: false,
@@ -53,49 +55,44 @@ fn closed_lid_in_case_never_fires() {
 }
 
 #[test]
-fn lid_open_in_case_fires_once_by_next_frame() {
+fn lid_open_in_case_never_fires_and_ear_out_fires_immediately_once() {
     let (t, mut p) = (Instant::now(), Preconnect::default());
-    // 缺仓电量：不满足“有效仓电量 + 任意耳电量”
+    // 缺仓电量或仓电量齐全时，只要两耳仍在仓就不得提前抢占 Slot #1
     let mut no_case = lid_open_in_case();
     no_case.case = None;
     assert!(!p.observe(at_ms(t, 0), &no_case, true));
     assert!(!p.observe(at_ms(t, 200), &no_case, true));
-    // 数据齐备后，最迟次帧（200ms 内）发起一次
-    let fired = (0..2)
-        .filter(|&i| p.observe(at_ms(t, 400 + i * 200), &lid_open_in_case(), true))
-        .count();
-    assert_eq!(fired, 1, "开盖在仓应在两帧内发起且只发起一次");
-    // 仍在仓：不重复
-    assert!((0..10).all(|i| !p.observe(at_ms(t, 1000 + i * 200), &lid_open_in_case(), true)));
+    assert!((0..10).all(|i| !p.observe(at_ms(t, 400 + i * 200), &lid_open_in_case(), true)));
+    // 真正取出耳机：首帧即触发一次，且后续帧不重复
+    assert!(p.observe(at_ms(t, 2600), &ear_out(), true));
+    assert!((0..12).all(|i| !p.observe(at_ms(t, 2800 + i * 200), &ear_out(), true)));
 }
 
 #[test]
-fn success_then_ear_out_does_not_refire() {
+fn cancel_pending_exit_rearms_when_buds_return_to_case() {
     let (t, mut p) = (Instant::now(), Preconnect::default());
-    let fired = (0..3)
-        .filter(|&i| p.observe(at_ms(t, i * 200), &lid_open_in_case(), true))
-        .count();
-    assert_eq!(fired, 1);
-    // 成功/在途：随后取耳不得再触发
-    assert!((0..12).all(|i| !p.observe(at_ms(t, 600 + i * 200), &ear_out(), true)));
+    assert!(p.observe(at_ms(t, 0), &ear_out(), true));
+    // 在 2.5s 手机优先让路窗口内又放回充电仓，取消待建链并立刻重武装
+    p.cancel_pending_exit();
+    assert!(!p.observe(at_ms(t, 500), &lid_open_in_case(), true));
+    // 再次取出耳机：无需等待 3s 回仓稳定期即可再次触发一次
+    assert!(p.observe(at_ms(t, 1200), &ear_out(), true));
+    assert!(!p.observe(at_ms(t, 1400), &ear_out(), true));
 }
 
 #[test]
-fn failed_in_case_gives_up_but_ear_out_confirms_once() {
+fn stable_in_case_with_open_lid_rearms_next_exit() {
     let (t, mut p) = (Instant::now(), Preconnect::default());
-    let fired = (0..3)
-        .filter(|&i| p.observe(at_ms(t, i * 200), &lid_open_in_case(), true))
-        .count();
-    assert_eq!(fired, 1);
-    // 首次开盖请求 5.5s 后超时
-    p.failed(at_ms(t, 5500));
-    // 仍在仓：不再尝试
-    assert!((0..8).all(|i| !p.observe(at_ms(t, 5700 + i * 200), &lid_open_in_case(), true)));
-    // 随后取耳：两帧确认补一次
-    assert!(!p.observe(at_ms(t, 7400), &ear_out(), true));
-    assert!(p.observe(at_ms(t, 7600), &ear_out(), true));
-    // 补发之后同样不重复
-    assert!((0..6).all(|i| !p.observe(at_ms(t, 7800 + i * 200), &ear_out(), true)));
+    assert!(p.observe(at_ms(t, 0), &ear_out(), true));
+    // 单帧偶发在仓不得重置
+    assert!(!p.observe(at_ms(t, 800), &lid_open_in_case(), true));
+    assert!(!p.observe(at_ms(t, 1000), &ear_out(), true));
+    // 稳定回仓 >= 3s（即使保持开盖）后重置 lid_was_open 与 attempt
+    assert!(!p.observe(at_ms(t, 2000), &lid_open_in_case(), true));
+    assert!(!p.observe(at_ms(t, 5100), &lid_open_in_case(), true));
+    // 下一次真正取耳在首帧触发且只触发一次
+    assert!(p.observe(at_ms(t, 5400), &ear_out(), true));
+    assert!((0..6).all(|i| !p.observe(at_ms(t, 5600 + i * 200), &ear_out(), true)));
 }
 
 #[test]
@@ -103,7 +100,7 @@ fn ineligible_never_fires() {
     let (t, mut p) = (Instant::now(), Preconnect::default());
     assert!((0..10).all(|i| !p.observe(at_ms(t, i * 200), &lid_open_in_case(), false)));
     assert!((0..10).all(|i| !p.observe(at_ms(t, 2000 + i * 200), &ear_out(), false)));
-    // 恢复 eligible 后行为不变：取耳两帧仍只补一次
+    // 恢复 eligible 后：取耳只触发一次
     let fired = (0..2)
         .filter(|&i| p.observe(at_ms(t, 4000 + i * 200), &ear_out(), true))
         .count();

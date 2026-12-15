@@ -1,4 +1,8 @@
 //! BLE 出仓预连接纯状态机：无 I/O，now 由调用方传入。
+//!
+//! 仅在确认“已出仓”（`!both_in_case` 且至少一只非充电耳机上报电量）时触发，
+//! 不在“开盖仍在仓”（`both_in_case == true`）阶段提前建链，避免 PC 抢占
+//! Slot #1 阻断 iPhone 自动回连并引发后续 `reason 0x14` 踢出。
 use crate::le::ProximityData;
 use std::time::{Duration, Instant};
 
@@ -10,8 +14,6 @@ const ABSENT_RESET: Duration = Duration::from_secs(45); // 长时间消失阈值
 enum Attempt {
     #[default]
     Ready,
-    Lid,
-    AwaitExit,
     Exit,
 }
 
@@ -22,7 +24,6 @@ pub(crate) struct Preconnect {
     attempt: Attempt,
     in_case_since: Option<Instant>,
     last_seen: Option<Instant>,
-    last_exit: Option<Instant>,
     lid_was_open: bool,
     deferred: Option<Instant>,
     unavailable_pending: bool,
@@ -30,8 +31,8 @@ pub(crate) struct Preconnect {
 }
 
 impl Preconnect {
-    // Use the ordinary lid/exit validation while the bridge starts. Only a
-    // confirmed edge is deferred, never a single ambiguous battery frame.
+    // Use the ordinary case-exit validation while the bridge starts. Only a
+    // confirmed exit edge is deferred, never an in-case or ambiguous frame.
     pub(crate) fn observe_for_bridge(
         &mut self,
         now: Instant,
@@ -40,9 +41,7 @@ impl Preconnect {
         waiting: bool,
     ) -> bool {
         if self.deferred.is_some()
-            && (!eligible
-                || (advert.both_in_case && !advert.lid_open)
-                || self.model != Some(advert.model_id))
+            && (!eligible || advert.both_in_case || self.model != Some(advert.model_id))
         {
             self.clear_unavailable();
         }
@@ -55,23 +54,44 @@ impl Preconnect {
         }
     }
 
-    pub(crate) fn take_deferred(&mut self, now: Instant, allowed: bool) -> bool {
-        let Some(at) = self.deferred.take() else {
-            return false;
-        };
+    pub(crate) fn take_deferred_at(&mut self, now: Instant, allowed: bool) -> Option<Instant> {
+        let at = self.deferred.take()?;
         if allowed && now.saturating_duration_since(at) <= Duration::from_secs(30) {
-            return true;
+            return Some(at);
         }
         self.attempt = Attempt::Ready;
         self.lid_was_open = false;
         self.confirm = None;
-        false
+        None
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn take_deferred(&mut self, now: Instant, allowed: bool) -> bool {
+        self.take_deferred_at(now, allowed).is_some()
+    }
+
+    /// Re-defer an already triggered case-exit if the bridge went offline
+    /// during the phone head-start delay before paging began.
+    pub(crate) fn defer_at(&mut self, at: Instant) {
+        if self.attempt == Attempt::Exit && self.deferred.is_none() {
+            self.deferred = Some(at);
+        }
+    }
+
+    /// Re-arm the state machine when a delayed case-exit preconnect is
+    /// cancelled before paging (for example, buds returned to the case during
+    /// the phone head-start window).
+    pub(crate) fn cancel_pending_exit(&mut self) {
+        self.attempt = Attempt::Ready;
+        self.lid_was_open = false;
+        self.confirm = None;
+        self.deferred = None;
     }
 
     /// Record that the last preconnect attempt failed because Windows did not
     /// have the Bluetooth audio device ready yet (e.g. right after wake).
     pub(crate) fn mark_unavailable(&mut self) {
-        if matches!(self.attempt, Attempt::Lid | Attempt::Exit) && !self.unavailable_retried {
+        if self.attempt == Attempt::Exit && !self.unavailable_retried {
             self.unavailable_pending = true;
         }
     }
@@ -86,8 +106,7 @@ impl Preconnect {
         self.unavailable_pending = false;
     }
 
-    // A retry made during the page consumes the exit retry too. In particular
-    // a later failed() must not put this visit back into AwaitExit.
+    // A retry made during the page consumes the exit retry too.
     pub(crate) fn consume_retry(&mut self) {
         self.clear_unavailable();
         self.unavailable_retried = true;
@@ -114,21 +133,10 @@ impl Preconnect {
             false
         }
     }
-    /// A failed early page is retried only when the user really removed a
-    /// bud. That edge may already have arrived while Windows was paging.
-    pub(crate) fn failed(&mut self, now: Instant) -> bool {
-        if self.attempt != Attempt::Lid {
-            return false;
-        }
-        self.attempt = Attempt::AwaitExit;
-        self.confirm = None;
-        if self
-            .last_exit
-            .is_some_and(|t| now.saturating_duration_since(t) <= Duration::from_secs(6))
-        {
-            self.attempt = Attempt::Exit;
-            return true;
-        }
+
+    /// In-case preconnect is disabled so there is no separate early-lid retry
+    /// state; retained for caller symmetry.
+    pub(crate) fn failed(&mut self, _now: Instant) -> bool {
         false
     }
 
@@ -145,46 +153,39 @@ impl Preconnect {
             self.model = Some(advert.model_id);
             self.in_case_since = None;
             self.confirm = None;
-            self.last_exit = None;
             self.lid_was_open = false;
-        }
-        let out = reliable_exit(advert);
-        if advert.both_in_case {
-            self.last_exit = None;
-        } else if out && self.attempt == Attempt::Lid {
-            self.last_exit = Some(now);
         }
         if !eligible {
             self.confirm = None;
             self.in_case_since = None;
             return false;
         }
-        // Pro 1 often omits the case nibble once the buds leave the case.
-        // With an open lid and a non-charging bud reporting its level, the
-        // first advertisement is enough. Never infer this from the lid alone.
-        let open = advert.lid_open
-            && (out
-                || (advert.case.is_some() && (advert.left.is_some() || advert.right.is_some())));
         if advert.both_in_case {
+            self.confirm = None;
             let since = *self.in_case_since.get_or_insert(now);
-            if now.saturating_duration_since(since) >= IN_CASE_STABLE
-                && (!advert.lid_open || self.attempt == Attempt::Exit)
-            {
+            if now.saturating_duration_since(since) >= IN_CASE_STABLE {
                 self.attempt = Attempt::Ready;
+                self.lid_was_open = false;
                 self.unavailable_pending = false;
                 self.unavailable_retried = false;
             }
-        } else {
-            self.in_case_since = None;
+            return false;
         }
-        let opening = open && !self.lid_was_open;
-        self.lid_was_open = advert.lid_open && (open || self.lid_was_open);
+        self.in_case_since = None;
+        // Pro 1 often omits the case nibble once the buds leave the case.
+        // With an open lid and a non-charging bud reporting its level, the
+        // first out-of-case advertisement is enough. Never trigger while both
+        // buds are still in the case.
+        let out = reliable_exit(advert);
+        let open_exit = advert.lid_open && out;
+        let opening = open_exit && !self.lid_was_open;
+        self.lid_was_open = advert.lid_open && (open_exit || self.lid_was_open);
         if opening && self.attempt == Attempt::Ready {
-            self.attempt = if out { Attempt::Exit } else { Attempt::Lid };
+            self.attempt = Attempt::Exit;
             self.confirm = None;
             return true;
         }
-        if !out || !matches!(self.attempt, Attempt::Ready | Attempt::AwaitExit) {
+        if !out || self.attempt != Attempt::Ready {
             self.confirm = None;
             return false;
         }
@@ -381,7 +382,7 @@ mod pending_tests {
     }
 
     #[test]
-    fn exit_during_inflight_page_retries_exactly_once() {
+    fn in_case_open_lid_defers_until_real_exit_and_defer_at_recovers() {
         let t = Instant::now();
         let mut p = Preconnect::default();
         let mut a = ProximityData {
@@ -393,13 +394,36 @@ mod pending_tests {
             left_charging: true,
             ..Default::default()
         };
-        assert!(p.observe(t, &a, true));
+        // Lid open while both buds are still in case must never trigger.
+        assert!(!p.observe(t, &a, true));
+        // Real case-exit fires once.
         a.left_charging = false;
         a.both_in_case = false;
-        assert!(!p.observe(t + Duration::from_secs(2), &a, false));
-        assert!(p.failed(t + Duration::from_millis(5500)));
-        assert!(!p.failed(t + Duration::from_secs(11)));
+        let exit_at = t + Duration::from_secs(2);
+        assert!(p.observe(exit_at, &a, true));
+        assert!(!p.failed(t + Duration::from_millis(5500)));
+        // If bridge drops during the phone head-start window, defer_at preserves the timestamp.
+        p.defer_at(exit_at);
+        assert_eq!(p.take_deferred_at(exit_at + Duration::from_millis(800), true), Some(exit_at));
+        assert_eq!(p.take_deferred_at(exit_at + Duration::from_millis(900), true), None);
+        // Repeated out-of-case adverts do not refire.
         assert!(!p.observe(t + Duration::from_secs(12), &a, true));
+
+        // Returning to case while bridge-deferred clears the deferred trigger even with lid open.
+        let mut p2 = Preconnect::default();
+        assert!(!p2.observe_for_bridge(exit_at, &a, true, true));
+        let open_in_case = ProximityData {
+            model_id: 0x200e,
+            left: Some(100),
+            case: Some(60),
+            both_in_case: true,
+            lid_open: true,
+            ..Default::default()
+        };
+        assert!(!p2.observe_for_bridge(exit_at + Duration::from_millis(500), &open_in_case, true, true));
+        assert_eq!(p2.take_deferred_at(exit_at + Duration::from_secs(1), true), None);
+        // Taking a bud back out once bridge is running triggers cleanly.
+        assert!(p2.observe_for_bridge(exit_at + Duration::from_secs(2), &a, true, false));
     }
 
     #[test]

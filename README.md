@@ -7,7 +7,7 @@
 [已知问题与验收清单](KNOWN_ISSUES.md) 汇总了自动连接、播放切换及电量显示的 8 项问题，并单独记录短暂断声的排查进度。
 
 1. 新机器请先看 [架构、安装和回滚](ARCHITECTURE.md)。桥接服务会接管蓝牙适配器，安装、恢复和重启服务可能中断其他蓝牙设备。
-2. 双击根目录的 `NTPods.exe`，在 Windows 管理员确认框选择“是”。启动器和 `dist\app\ntpods-winui.exe` 均内嵌 `requireAdministrator`。前端会请求启动已安装的桥接服务，并以相同权限拉起同目录的守护进程。关闭主窗口后仍在托盘运行。启动器还会应用 `dist\bridge-staging` 中的待更新服务包，可能中断其他蓝牙连接。普通权限的登录启动项可能无法自动运行要求管理员权限的应用，本次未更改系统登录设置。
+2. 双击根目录的 `NTPods.exe`，在 Windows 管理员确认框选择“是”。启动器和 `dist\app\ntpods-winui.exe` 均内嵌 `requireAdministrator`。前端会请求启动已安装的桥接服务，并以相同权限拉起同目录的守护进程。关闭主窗口后仍在托盘运行。启动器还会自动应用 `dist\app-staging` 与 `dist\bridge-staging` 中的待更新包（更新服务包可能短暂中断其他蓝牙连接）。普通权限的登录启动项可能无法自动运行要求管理员权限的应用，本次未更改系统登录设置。
 3. 打开「设置 → 快速切换与快捷键」。可开启全局快捷键 `Ctrl+Alt+A` 在连接和断开之间切换。手动断开会阻止播放自动拉回，直到再次主动连接，或耳机离开超过 45 秒后重新出现并唤醒。
 4. 守护进程配置和日志分别在 `%LOCALAPPDATA%\NTPods\config.json` 和 `daemon.log`。日志可能包含蓝牙地址，分享前请脱敏。
 
@@ -33,10 +33,16 @@
 
 1. 确认同一副 AirPods 已分别与电脑、iPhone 配对，且各自单独播放正常。
 2. 在「设置 → 快速切换与快捷键」开启「与 iPhone 自动切换（实验性）」。保留「电脑播放声音时自动拉回耳机」开启，便于从手机切回电脑。所有模式都已移除空闲断开逻辑，旧配置中的 `idle_release_enabled` 不再生效。
-3. 若耳机已连接，请在方便时放回充电盒、合盖，再取出佩戴。让 iPhone 正常连接，电脑先保持安静。两个开关都打开时，收到含仓及耳机电量的开盖广播就会提前连接。若开盖广播缺少仓电量，但已显示耳机出仓、至少一只耳机上报电量且未充电，也会立即尝试。没有开盖信号时，连续两次确认有耳机离仓也可以触发。可先用手机播放，再在电脑播放视频，核对预连接期间手机声音是否连续。若已知耳机在附近但预连接失败，仍可由电脑播放触发连接。
+3. 若耳机已连接，请在方便时放回充电盒、合盖，再取出佩戴。让 iPhone 正常连接，电脑先保持安静。两个开关都打开时，程序在“两耳仍在充电仓内（含仅开盖）”阶段不会提前抢连；待确认至少一只耳机离仓且未充电后，会让出约 1.2 秒优先窗口给 iPhone 自动回连，随后暂停 BLE 扫描让出 2.4 GHz 射频并以第二主机身份静默补连以建立双连接（若期间耳机放回仓内则取消等待并重武装；若电脑开始播放声音则立即切入连接，不等待 1.2 秒）。没有开盖信号时，连续两次确认有耳机离仓同样会触发。可先用手机播放，再在电脑播放视频，核对预连接期间手机声音是否连续。若已知耳机在附近但预连接失败，仍可由电脑播放触发连接。
 4. 保持电脑播放，在手机开始播放媒体。耳机上报另一台设备接管约 300 毫秒后，程序会尝试暂停支持 Windows 系统媒体控制（SMTC）的播放器。比此时间更短的临时音源不会触发媒体暂停，明确的来电事件优先。手机何时开始请求播放权仍由 iOS 和耳机决定。
 5. 让电脑暂停约半秒，再点击播放。电脑每 120 毫秒检测一次声音，连续两个有声样本会触发切换尝试。耳机明确报告另一台设备在通话时，程序不发送此请求。两端各暂停 1 分钟再恢复，核对设备仍保持连接。以上时间为软件检测和等待时间，蓝牙重连或系统音频切换需额外时间。
 6. 关闭实验开关即可恢复原策略。若仍有切换异常，将耳机放回盒中再取出。不需要卸载桥接服务。
+
+### 手机播放时没有切到耳机
+
+先看 iPhone 的当前音频输出。耳机上报的设备列表里可能同时列出电脑和手机，但手机的第一位状态码为 `00` 时，程序没有手机在线的证据。`01` 表示等待进一步确认。两端均为 `02` 时，日志会出现 `two hosts connected`。这时再看 `source Remote` 判断耳机是否已切到另一台设备。
+
+如果只有电脑在线，先在 iPhone 控制中心的音频输出列表中选择这副 AirPods 并播放，再暂停手机、播放电脑声音，最后直接点手机播放。无需主动断开电脑。排查时应对照本次连接的时间段，旧会话的双向切换记录不能证明当前手机在线。
 
 ### 怎么判断是否成功
 
@@ -56,7 +62,7 @@ Get-Content "$env:LOCALAPPDATA\NTPods\daemon.log" -Tail 150 -Wait | Select-Strin
 
 | 消息 | 含义 |
 | --- | --- |
-| `preconnect trigger`、`preconnect handshake in … ms` | 电脑尝试在开盖或出仓时连接、完成控制通道握手。握手耗时不包含等待广播的时间，也无法证明已建立双连接。 |
+| `preconnect trigger`、`preconnect handshake in … ms` | 电脑在确认耳机出仓并让出约 1.2 秒手机优先窗口后发起连接、完成控制通道握手。握手耗时不包含等待广播与让路窗口的时间，也无法证明已建立双连接。 |
 | `PC audible while connected`、`sent PC playback claim` | 已连接时检测到电脑有声、发出接管请求。结合后续 `source Local` 可估算电脑端切换耗时。 |
 | `SDP enabled=true` 或 `sent score`、`sent state` | 本机已发布记录或向桥接层发出了初始化数据。仅凭发送成功无法判断耳机是否接受。 |
 | `output: ears`、`both in case`、`bud out` | 耳机上报的佩戴和入仓状态。首次收到状态时可能已佩戴一段时间。 |
@@ -69,16 +75,16 @@ Get-Content "$env:LOCALAPPDATA\NTPods\daemon.log" -Tail 150 -Wait | Select-Strin
 
 ### 行为与限制
 
-- 电脑从待机恢复时，若桥接仍在启动或离线，程序会暂存通过校验的开盖或出仓信号，最长 30 秒。桥接恢复时会重新检查附近状态、连接状态和自动切换设置。已合盖回仓、手动断开或停用自动切换会取消这次等待。首次预连接因蓝牙设备未就绪而失败时，恢复补连计入同一次尝试，最多补连一次。
+- 电脑从待机恢复时，若桥接仍在启动或离线，程序会暂存通过校验的出仓信号，最长 30 秒。桥接恢复时会重新检查附近状态、连接状态和自动切换设置，并按距离出仓已过时间补足剩余的 1.2 秒手机优先窗口。已放回仓内（无论是否合盖）、手动断开或停用自动切换会取消这次等待。首次预连接因蓝牙设备未就绪而失败时，恢复补连计入同一次尝试，最多补连一次。
 - 手机播放或使用麦克风期间，电脑继续记录游戏是否有声。保护结束时，持续的游戏声不会单独触发改选输出。若电脑在此期间发起播放请求，耳机在 2 秒内确认电脑接管后可重新选择耳机。手动切到音响仍优先，耳机输出暂时消失不算手动切走。
 - 低延迟模式会改变蓝牙编码，实际换码仍可能短暂断声。程序会等待 200 毫秒合并快速操作。断开请求发出前切回原模式可保留连接，发出后再切换由最后一次设置接手重连。点击手动断开、连接或修复可取消旧任务。
 - 游戏建议选择「系统默认」输出。实验切换和电脑播放拉回同时开启时，程序在耳机未连接时记住电脑默认输出。最近 3 秒有声且确认双耳都回仓时，程序尝试提前切回该设备。取出一只后，正在播放或此前由程序切回电脑时，会尝试选回 AirPods。这个操作会改变 Windows 的常规及多媒体默认输出，影响所有跟随默认输出的应用。不会主动设置通信设备、麦克风或音量，也不会要求蓝牙断开。关闭任一开关可停用后续切换，已经选中的输出可在 Windows 中手动调整。
 - 只在当前进程内记忆输出。若启动时耳机已经连上，需要等程序在未连接时观察到电脑输出。缺少原设备、两种默认角色不同、当前改选了第三个输出、耳机有多个活动播放端点或系统不支持切换接口时，交给 Windows 处理。耳机麦克风启用或已确认手机正在提供音源时，跳过此次自动改选。
 - 游戏可以先开着。检测到附近耳机已唤醒且电脑持续有声时，程序会尝试连接，不要求游戏先暂停。如果应用自己的音量表始终为零，程序会核对同一输出设备的音量表。只有该设备上存在未静音的活跃应用且没有检测到系统提示音干扰时才使用设备读数。日志中的 `meter=Endpoint` 表示采用了该读数。设备音量表反映混音结果，无法精确区分多个同时运行的应用。若游戏锁定了独立输出设备，耳机连上后该游戏仍可能继续使用原输出。
-- 双连接期间，电脑与手机同时保持蓝牙连接，耳机一次播放一个音源。暂停不会触发程序断开。预连接仅在电脑无实际声音、未使用耳机麦克风、未手动断开且无连接请求在途时尝试。即使两耳仍在仓内，只要收到含电量的开盖广播就可以预连接。开盖连接失败后，确认取出耳机可补连一次。蓝牙广播只能作为附近有耳机的提示，电脑始终向已有配对的设备请求连接。Windows 或耳机固件仍可能改变音频输出。
-- [smart_routing.rs](src/daemon/src/smart_routing.rs) 在连接时发出 `0x44` 路由信息，只有 `0x2E` 表中本机和另一台设备的状态均为 `02` 才发送 `0x14` 优先列表，每次会话最多 8 次。根据 `0x0E` 判断音源与通话状态，电脑请求播放权使用控制项 `0x06`。另一台设备可能是 iPad 或其他主机，不能仅凭蓝牙地址确认是 iPhone。
+- 双连接期间，电脑与手机同时保持蓝牙连接，耳机一次播放一个音源。暂停不会触发程序断开。预连接仅在电脑无实际声音、未使用耳机麦克风、未手动断开且无连接请求在途时尝试；为避免电脑抢占 Slot #1 导致 iPhone 无法自动回连并在手动接入时触发 `reason 0x14` 踢掉电脑，两耳仍在仓内（即使已开盖）时不再提前预连接，改为在确认取出耳机后等待约 1.2 秒再暂停 BLE 扫描并静默补连。若在等待期间放回充电仓会取消并立即重武装，若电脑开始播放声音则会取消等待并立刻切换连接。蓝牙广播只能作为附近有耳机的提示，电脑始终向已有配对的设备请求连接。Windows 或耳机固件仍可能改变音频输出。
+- [smart_routing.rs](src/daemon/src/smart_routing.rs) 在连接时发出 `0x44` 路由信息，只有 `0x2E` 表中本机和另一台设备的状态均为 `02` 才发送 `0x14` 优先列表；单轮未确认切换内最多重试 8 次，每次 `0x0E` 确认切到 `Local` 或 `Remote` 时重置本轮配额。双端均为 `02` 且当前归属手机侧（`Remote`、刚静默双连或 `0x2E` 由手机持 `HOST_PLAYS`）时，守护进程通过桥接命令 `0x2C` 通知 [HciProxy.Avdtp.cs](src/bridge/HciProxy.Avdtp.cs) 先本地接住 Windows 过早发出的原始 `AVDTP START`，避免在 `AAP Claim` 到达前挂起或触发并发 START 断链；待电脑实际发声先发出 `AAP Claim` 与 `[电脑, 手机]` `0x14` 优先列表，再由 `0x2E` 翻回电脑（或 `60 ms` 后 `claim-wake`）干净发出单次 `AVDTP START`。双端均为 `02` 时，若 `0x2E` 将播放标志（`HOST_PLAYS`，bit 1）明确切给对端（如 `02 03` / `02 05`）且本机无 1 秒内未确认抢权、也不属于刚切到 `Local` 后 1.5 秒内的滞后回包，会立即提前发出 `[手机, 电脑]` 的 `0x14` 优先列表；反过来，电脑在 `Idle` 发出 `Claim` 或 `0x2E` 确认本机拿回 `HOST_PLAYS`（非通话期间）时，也会立即发出 `[电脑, 手机]` 优先列表。若电脑发出 `Claim` 后持续有声却在 `Idle` 停滞超过 1.2 秒，守护进程最多触发一次补救：通过桥接命令 `0x2B` 让 [HciProxy.Avdtp.cs](src/bridge/HciProxy.Avdtp.cs) 在 Windows 仍在播流且无在途 `Windows AVDTP START` 时透明执行一次 `AVDTP SUSPEND → START`（或 `START`），同时补发 `Claim` 与优先列表，不改动系统默认输出且保留通话保护。根据 `0x0E` 判断音源与通话状态，电脑请求播放权使用控制项 `0x06`。另一台设备可能是 iPad 或其他主机，不能仅凭蓝牙地址确认是 iPhone。
 - 手机通话结束或短暂接管（少于 20 秒）后，若耳机报告空闲并持续约 1.5 秒，尝试恢复被程序暂停的同一播放器。电脑已有其他播放或正在使用麦克风时跳过。长时间在手机播放后需要在电脑上主动播放。游戏和部分网页播放器可能不支持 SMTC。
-- 实验路由开启时，如果 Windows 因立体声锁定停用了免提，桥接服务尝试为目标耳机保留免提控制连接，无需打开语音流。关闭实验开关或退出守护进程后撤销该请求。若手机已独占耳机，系统断开或耳机主动离线，程序无法保证双连接。完全断开时电脑看不到手机的通话状态。
+- 实验路由开启时，如果 Windows 因立体声锁定停用了免提，桥接服务会将该耳机的共享路由标记持久化到注册表（关闭实验开关时自动清除），在开机、唤醒或服务重启后虚拟蓝牙适配器就绪时即刻保留免提控制连接并临时发布 Apple PnP SDP 引导记录，待守护进程接管后交回单份 SDP 记录，避免 Windows 先于守护进程自动连上耳机而错过双主机协商；同时“共享设备”卡片仅展示实际已连接的主机（`0x2E` 状态 `02` 或本机无线电），避免将未连接的 `00` 槽位误显示为已共享。若手机已独占耳机，系统断开或耳机主动离线，程序无法保证双连接。完全断开时电脑看不到手机的通话状态。
 
 ## 2026-12-14 实验前基线
 
@@ -96,6 +102,128 @@ Get-Content "$env:LOCALAPPDATA\NTPods\daemon.log" -Tail 150 -Wait | Select-Strin
 ## 任务记录
 
 每次完成任务后在这里追加日期、改动、验证结果和未验证项。涉及默认值和使用方式的改动同步更新上方说明，保留实验前基线。
+
+### 2026-12-15 缩短出仓佩戴到电脑连上的延迟（预连接寻呼期停扫 BLE + 让路窗缩至 1.2 s + 80 ms 快速接入）
+
+- **上轮实测验证 + 本轮耗时拆解（15:21–15:24 日志）**：
+  - 上一轮修复（`0x2C SetPeerAudioHold` + 严格 `WindowsStartPending` 门控 + 自包含发布）**已真机验证通过**：`15:22:15` 建立 `02/02` 双连接后，`15:22:20.523` 电脑首次点击播放音乐由桥接先本地接住 `Windows AVDTP START` → `20.619` WASAPI 仅 `96 ms` 即检出有声 → `20.737` 发 `AAP Claim` + `0x14` → `20.752` `hosts-wake` 发单次 `our AVDTP START` → `21.061` 接收确认（仅丢 24 包，总计 **`0.54 s`**，**0 次扬声器播放、0 次断链**）；随后 2 轮 `电脑 ↔ 手机` 互切也均平稳完成（末轮 `0.89 s`）。
+  - 本次“从拿出耳机到电脑连上偏慢”全链路耗时 **`13.23 s`**（`15:22:02.095` → `15:22:15.324`），日志拆解出 3 处可压减的开销：
+    1. **静默预连接期间未暂停 BLE 扫描（+5.12 s Page Timeout）**：`AutoAttempt::needs_scan` 仍保留旧版在仓预连接遗留的 `self.passive` 分支（且 [le.rs](src/daemon/src/le.rs) 停扫轮询长达 `500 ms`），导致 Intel AX211 在 Windows 发起 Classic 寻呼（`0x0405`）期间继续占用 2.4 GHz 射频跑 BLE 扫描（`0x2042`），`15:22:04.665` 首次寻呼撞上 `5.12 s` 超时，直到第二次寻呼才在 `200 ms` 内于 `15:22:10.012` 建链。
+    2. **手机优先让路窗口 `2500 ms` 偏保守（+1.3 s，并易错过出仓后前 2–3 s 高占空比 Page Scan 窗口）**：Windows 自身 `ks_oneshot` 到 ACL 建链本就需 `~0.7–1.1 s`，改为出仓让路 `1200 ms` 后 ACL 仍稳定落在出仓后 `~1.9–2.3 s`（稳晚于 iPhone `~0.8–1.2 s` 自动回连），同时能命中 AirPods 出仓初期的高占空比寻呼窗。
+    3. **建链期 AAP 管道轮询间隔 `250 ms`（本轮浪费 `+237 ms`）**：`15:22:10.012` ACL 已就绪，但 `run_receiver` 睡在 `250 ms` 间隔里直到 `10.249` 才打开 AAP 通道（且 `1167` 日志刷屏）。
+- **改动（仅守护进程，桥接服务无需改动）**：
+  - **寻呼期间立即暂停 BLE 扫描**（[main.rs](src/daemon/src/main.rs)、[le.rs](src/daemon/src/le.rs)）：`AutoAttempt::needs_scan` 改为 `self.expired(now)`，让被动预连接与主动播放切入在寻呼阶段都将 100% 2.4 GHz 射频让给 Classic Bluetooth 寻呼；同步将 `le::watch_nearby` 启停检查间隔从 `500 ms` 缩至 `100 ms`。
+  - **手机优先让路窗口调优至 `1200 ms`**（[main.rs](src/daemon/src/main.rs)）：`PRECONNECT_PHONE_HEAD_START` 从 `2500 ms` 缩至 `1200 ms`，取消检测切片从 `250 ms` 缩至 `100 ms`。
+  - **自动建链期 `80 ms` 快速接入与日志收敛**（[main.rs](src/daemon/src/main.rs)、[driver.rs](src/daemon/src/driver.rs)）：`auto_attempt.is_some()` 期间将 `run_receiver` 管道探测间隔从 `250 ms` 缩至 `80 ms`（同时将 `*fails >= 25` 仅限手动连接，自动连接严格以 `5.5 s` 挂钟与 `15 s` 兜底为准，避免 `80 ms × 25 = 2 s` 提前放弃），并按每 15 次收敛重复的 `err=1167` 等待日志。
+- **验证与就绪**：`cargo test` **146 项常规测试全部通过、0 失败、0 警告**（2 项环境测试跳过，更新 `automatic_page_pauses_ble_scanning_until_expired` 覆盖主/被动两种寻呼均暂停 BLE 扫描）；`ntpodsd.exe` Release 构建 **0 警告、0 错误**；`git diff --check` 通过。已暂存 `dist\app-staging\ntpodsd.exe`（`3B892E210ABDD131`），未改动桥接服务（`dist\bridge-staging\` 不存在，双击 `NTPods.exe` 仅秒级热替换守护进程不重启蓝牙服务）。尚未在真机实测新出仓建链总耗时与双连接成功率，待用户双击 `NTPods.exe` 热替换后验收。
+
+### 2026-12-15 修复双连接首次电脑播放短暂掉回扬声器（手机归属期拦截原始 AVDTP START + 严控 WindowsStartPending）
+
+- **上轮实测验证 + 本轮根因定位（15:02–15:04 日志）**：
+  - 上一轮（禁止在仓抢连 + 出仓让路 `2.5 s`）**已真机验证通过**：`15:02:39` 开盖在仓阶段静默等待、`15:02:40.007` 确认出仓让路 `2500 ms` → `15:02:42.517` 补连 → `15:02:47.675` **首试直接建立 `02/02` 双连接**（`phone=02 03, pc=02 05`）；后续 `15:03:23 → 15:03:28` 双向切换也仅用 **`0.75 s`**（`exiting Sniff Mode` 6 ms 完成 → `our AVDTP START accepted` → `source Local`）。
+  - 双连接建立后电脑**首次点击播放音乐**出现约 3 秒扬声器播放的根因由 `15:03:06.208–15:03:11.702` 日志精确还原：
+    1. `15:03:06.208` 音乐播放器刚打开输出流，Windows `btha2dp` 即向当前仍归属手机侧（`phone=02 03, pc=02 05`）的 AirPods 直接发出了 `Windows AVDTP START (label=10)`，比守护进程检测到 WASAPI 有声并发出 `AAP Claim`（`15:03:07.088`）早了整整 **880 ms**；AirPods 未在 `AAP Claim` 前应答该 `START`，反而阻塞了 Windows 音频缓冲（令 WASAPI 延迟 `756 ms` 才测到有声）。
+    2. 桥接层 [HciProxy.Avdtp.cs](src/bridge/HciProxy.Avdtp.cs) 在转发 `Windows AVDTP START` 时未等 AirPods 回复 `Accept` 就乐观置 `Streaming = true`，且未跟踪 `WindowsStartPending`。`15:03:08.293` 守护进程触发 `stuck-claim (bounce=true)` 时，桥接误以为流已启动而发出 `our AVDTP SUSPEND (label=3)`，被 AirPods 立刻以 `0x31 BAD_STATE` 拒绝（证实 `SEID 2` 尚未进入 `STREAMING`）；随后 `EndA2dpRestartLocked` 紧接着砸出 `our AVDTP START (label=4)` 与尚未应答的 `Windows AVDTP START (label=10)` 冲突，**7 ms 后**（`15:03:08.312`）AirPods 主动关闭了整个 AVDTP 信令通道 `0x0040/0x0B0C`，导致 Windows 销毁耳机端点（`15:03:09.022 endpoint_active=false`）并回落到笔记本扬声器，直到 `15:03:11.702` 由 `output_route` 重建端点才恢复。
+- **改动（桥接 + 守护进程）**：
+  - **新增桥接归属提示协议 `0x2C SetPeerAudioHold` 与严格 `WindowsStartPending` 门控**（[Protocol.cs](src/bridge/Protocol.cs)、[Pipes.cs](src/bridge/Pipes.cs)、[Engine.cs](src/bridge/Engine.cs)、[HciProxy.Voice.cs](src/bridge/HciProxy.Voice.cs)、[HciProxy.Avdtp.cs](src/bridge/HciProxy.Avdtp.cs)）：
+    - 当双连接已确认且对端（手机）持有当前音频/优先权（`mode=1`）时，桥接收到 `Windows AVDTP START` 直接本地应答并转入 `PeerA2dpHeld`（Windows 缓冲不再卡顿，WASAPI 立刻出声触发 `AAP Claim`），等守护进程先发 `AAP Claim` 与 `0x14` 优先列表后再由 `RestartA2dp` 干净发出单次 `our AVDTP START`；切回单主机 / 关闭自动拉回 / 开启麦克风 / 管道断开（`mode=0`）时自动释放任何被暂挂的 Windows 流，PC 接管后（`mode=2`）停止拦截后续 `Windows AVDTP START`。
+    - 对所有透传的 `Windows AVDTP START`：若处于 Sniff Mode 先发 `0x0804` 唤醒；不再提前置 `Streaming = true`，严格跟踪 `WindowsStartPending` 直到收到 AirPods `Accept (0x02)`（记录 RTT）或 `Reject`/`CLOSE`；在 `WindowsStartPending` 在途期间（最长 `3500 ms`）禁止 `RestartA2dp` 与 `SUSPEND` 回调注入重叠 `SUSPEND`/`START`，彻底杜绝 7 ms AVDTP 断链；同时在 `OwnLabel >= 0` 分支加入 `RoutingA2dpWakeCooldownMs` 去重，避免 `hosts-wake` 与 `claim-wake` 重复入队。
+  - **守护进程同步归属状态与顺序化 `claim-wake`**（[driver.rs](src/daemon/src/driver.rs)、[smart_routing.rs](src/daemon/src/smart_routing.rs)、[main.rs](src/daemon/src/main.rs)、[latency_tests.rs](src/daemon/src/smart_routing/latency_tests.rs)）：
+    - 新增 `Session::should_hold_windows_start(pull, mic)`、`compute_peer_audio_hold_mode` 与串行去重同步 `sync_peer_audio_hold` / `flush_peer_audio_hold`（在连接建立、`0x0E`/`0x2E`、120 ms 轮询、开关切换、断开及桥接重连时收敛到最新状态）；`Source::Idle` 下发出 `Action::Claim` 后将 `claim-wake` 延后 `60 ms`（若 AirPods 在 ~17 ms 翻 `0x2E` 则 `hosts-wake` 立即先唤醒），确保 `AAP Claim` + `0x14` 始终严格先于 `AVDTP START` 到达 AirPods。
+- **验证与就绪**：`AirPodsBridge.Service` Release 自包含发布（`--self-contained true`，并已同步修正 [build.ps1](scripts/build.ps1) 第 109 行防止覆盖掉自包含 `runtimeconfig.json` 导致本地 `hostfxr.dll` 找不到框架）**0 警告、0 错误**；`cargo test` **146 项常规测试全部通过、0 失败、0 警告**（2 项环境测试跳过，新增 `peer_audio_hold_encodes_0x2c_plus_le_mac_and_mode`、Scenario 20 `peer_owned_dual_host_holds_windows_start_until_pc_claims_and_releases_on_single_host` 与 `peer_audio_hold_mode_maps_all_states`）；`ntpodsd.exe` Release 构建 **0 警告、0 错误**；`git diff --check` 通过。已落地 `dist\app\ntpodsd.exe`（`F5AA2589EB5FBBDC`）并重新暂存完整自包含包 `dist\bridge-staging\`（195 文件，`AirPodsBridge.Service.dll` `F3C264AFFCEDB008`），待用户双击 `NTPods.exe` 自动热替换并拉起服务后真机复测“双连接后电脑首次点播音乐”是否全程耳机直出、零扬声器回落。
+
+### 2026-12-15 修复电脑抢先连接导致无法同时双连与手机接入踢掉电脑（禁止在仓抢连 + 出仓让路 2.5 s）
+
+- **上轮实测验证 + 本轮根因定位（14:31–14:34 日志与两天 13 次预连接全量核对）**：
+  - 上一轮（Sniff Mode 主动退出 + `MaxOursOutstanding = 2` + `AvdtpAnswerTimeout = 2500 ms` + `Remote` 门控）**已真机验证通过**：`14:32:48` 建立 `02/02` 双连接后，连续完成 2 轮 `电脑 → 手机 → 电脑` 完整往返，切换耗时分别为 `0.77 s` 与 `1.02 s`（含 `14:33:24.600` 从 `448.8 ms` 深度 Sniff 主动退出 → `24.922` Active → `25.622` `our AVDTP START accepted (hex=C207)`，期间平稳丢弃 347 个媒体包），**0 次中途无声、0 次扬声器回落**。
+  - 偶发“无法同时双连、电脑先连上后手机手动连就把电脑踢断、放回盒重取即可双连”的根因已由 `14:31:33` 失败样本与 `14:32:39` 成功样本及近两天全部 13 次 `preconnect` 统计 100% 证实：
+    1. `14:31:33.221` 仅刚开盖、两耳仍在仓内（`lid_open=true both_in_case=true`），仅 `10 ms` 后 `preconnect.rs` 即触发 `preconnect` 并在 `14:31:33.306`（比真正取出耳机早 `1.14 s`）抢占了 Slot #1（`pc=02 07, phone=00 01`）；iOS 检测到非 iCloud 主机已占住 Slot #1 后不会自动回连，用户于 `14:31:43` 在 iPhone 手动选择耳机触发强制抢占，AirPods 于 `14:31:54.137` 以 `reason 0x14` 踢掉电脑（且随后 `14:32:03` 手动点连接反过来又把手机踢成 `phone=00 01`，证明不能在 `reason 0x14` 后自动反抢）。
+    2. 全量统计近两天 13 次预连接：`both_in_case=true` 阶段抢连 4 次中有 **3 次** 抢赢 iPhone 导致单主机与 `reason 0x14`；`both_in_case=false` 0 ms 立即建链 9 次中有 1 次因 2.2 s 过快完成抢赢 iPhone；而让 iPhone 在出仓先完成自动回连、PC 晚约 `2.5 s` 作为 Host #2 补连时，**9/9（100%）直接建立稳定的 `02/02` 双连接**（如 `14:32:39.063` 取出 → `14:32:41.877` PC 补连 → `14:32:48` `phone=02 03, pc=02 05`）。
+- **改动（仅守护进程，桥接服务无需变动）**：
+  - **禁止在仓抢连与重武装接口**（[preconnect.rs](src/daemon/src/preconnect.rs)）：`Preconnect::observe` 在 `advert.both_in_case == true` 时一律返回 `false`（不再于开盖在仓阶段触发 `Attempt::Lid`），并保持 `lid_was_open = false` 使真正出仓首帧即可触发；新增 `cancel_pending_exit()`（在等待期内放回仓时立即重武装）、`take_deferred_at()` 与 `defer_at()`（保留桥接离线暂存时间戳以便补足手机让路时长）；同时 `observe_for_bridge` 在任意 `both_in_case == true` 时清理暂存。
+  - **出仓 2.5 秒手机优先让路窗口与完整取消门控**（[main.rs](src/daemon/src/main.rs)）：新增 `PRECONNECT_PHONE_HEAD_START = 2500 ms`、原子代次 `preconnect_gen` / `preconnect_pending_gen`（`compare_exchange` 无竞态消费）、纯校验函数 `should_fire_delayed_preconnect`、`cancel_delayed_preconnect` 与 `schedule_delayed_preconnect`；出仓静默预连接先让出 `2500 ms`（每 `250 ms` 检查取消），期间若放回仓内自动取消并重武装、若电脑开始播放声音（`SwitchState`）或点击连接/修复/断开/关闭开关则立即取消等待不拖慢主动播放；桥接恢复触发 `take_deferred_at` 时同样补足剩余的手机让路时间；若等待期间桥接离线则自动 `defer_at` 交给桥接恢复继续处理。
+  - **回归测试**（[lid_tests.rs](src/daemon/src/preconnect/lid_tests.rs)、[preconnect.rs](src/daemon/src/preconnect.rs)、[main.rs](src/daemon/src/main.rs)）：更新并新增在仓绝不抢连、出仓首帧触发、等待期回仓立即重武装、开盖稳定在仓 3 s 重武装、桥接暂存时间戳恢复以及 `should_fire_delayed_preconnect` 全条件门控测试（注：`dsh-harness` 任务因上游流卡住超过 4 分钟被取消，改由主流程完成测试编写与验收）。
+- **验证与就绪**：`cargo test` **143 项常规测试全部通过、0 失败、0 警告**（2 项环境测试跳过）；`ntpodsd.exe` Release 构建 **0 警告、0 错误**；`git diff --check` 通过。已暂存 `dist\app-staging\ntpodsd.exe`（`405DC76BFA2CA42F`），未改动桥接服务（`dist\bridge-staging\` 不存在，双击 `NTPods.exe` 仅热替换 `ntpodsd.exe` 不重启蓝牙服务）。尚未在真机实测多次开盖取出后是否每次均稳定建立 `02/02` 双连接，待用户双击 `NTPods.exe` 热替换后验证。
+
+### 2026-12-15 修复切回电脑中途无声并短暂掉回扬声器（Sniff Mode 唤醒、AVDTP 超时/重试防风暴与 Remote 门控）
+
+- **实测定位（14:01–14:03 日志）**：
+  - 上一轮热替换后的双连接建立（`02/02`，UI 正常显示同时连接）、`电脑 → 手机`（自动暂停电脑并切到手机）以及独立硬件读线程全部验证通过：`14:01:57.182`–`14:02:06.249` 期间桥接连续平稳丢弃了 **425 个 Windows AAC 媒体包**，合成 `0x13` 完成事件畅通，未再出现 4 缓冲耗尽。
+  - 残留的 `手机 → 电脑` 链路异常（手机已暂停，但电脑先无声 → 回落扬声器约 2.5 s → 再切回耳机正常播放）由 4 个连锁问题共同触发：
+    1. **ACL 陷入 448.75 ms 深度 Sniff Mode**：`14:01:57.840`（`PeerA2dpHeld` 丢弃媒体帧 0.66 s 后）控制器通过 `event 0x14` 将链路 `0x100` 置入 Sniff Mode（间隔 `0x02CE` = 718 slots = `448.75 ms`），导致后续每个自发 ACL 包都需等待 1–2 个 Sniff 周期（`449–897 ms`）才能空口确认。
+    2. **`MaxOursOutstanding = 1` 引发队头阻塞**：`14:02:04.198` `AAP Claim` 占满唯一自发槽位，把 `AVDTP_START (F00708)` 推迟到 `04.462`（+264 ms）才写入 USB；随后 `04.884` 守护进程发出的 PC 优先 `0x14` 列表又被卡在重发 `AVDTP_START (000708)` 之后，直到 AVDTP 关闭都未能发出。
+    3. **`AvdtpAnswerTimeout = 500 ms` 过短叠加重叠重发风暴**：`500 ms` 计时从入队开始而非空口确认开始，`F00708` 写入仅 243 ms（不足 1 个 Sniff 周期）即在 `04.705` 和 `05.205` 连续超时两次、篡改 `OwnLabel` 并向 `deferred` 队列连塞 3 条不同标签的 `AVDTP_START`（`F00708`、`000708`、`100708`）；`05.352` 刚完成第一条立刻紧接着砸出第二条，最终 AirPods 在 `14:02:06.249` 主动发送 L2CAP `0x06` 关闭了 AVDTP 信令通道 `0x0040/0x0B0B`，导致 Windows 卸载耳机端点并回落扬声器，直到 `14:02:09.174` `output_route` 触发 `ks_oneshot_audio` 重建 AVDTP（`0x0045/0x110B`）才恢复耳机出声。
+    4. **手机仍在 `Source::Remote` 播流时抢发 `AVDTP_START`**：`14:02:04.199` `Action::Claim` 在手机尚未暂停（早于 `05.332 Source::Idle` 整整 1.13 s）时就立刻发出 `claim-wake`，与手机端的单解码器释放产生冲突。
+- **改动**：
+  - **桥接主动退出 Sniff Mode 与自适应自发 ACL 额度**（[HciProxy.cs](src/bridge/HciProxy.cs)、[HciProxy.Voice.cs](src/bridge/HciProxy.Voice.cs)）：解析 `HCI_Mode_Change (0x14)` 跟踪 `Link.PowerMode` 并记录 AirPods 链路模式切换；在发送 AAP 路由控制包（`0x14` 优先列表 / `0x09 0x00 0x06` 抢权）、`PeerA2dpHeld` 期间的小 AAP 控制包以及 `RestartA2dp` 唤醒 A2DP 时，若链路处于 Sniff Mode（`PowerMode == 2`）立即通过 `SendOwnCommandLocked` 发送 `HCI_Exit_Sniff_Mode (0x0804)`（500 ms 冷却，其 `Command_Status 0x0F` 由桥接内部吞掉不泄漏给 Windows）；将 `MaxOursOutstanding` 提升至 `2` 并按 `min(2, _aclBuffers / 2)` 自适应上限（本机 4 缓冲 Intel AX211 允许 2 个并发自发包，消除 `Claim`/`0x14`/`AVDTP_START` 队头阻塞同时保留至少 2 个缓冲给 Windows）。
+  - **桥接 AVDTP 超时放宽、禁止重叠重试与增强诊断**（[HciProxy.Avdtp.cs](src/bridge/HciProxy.Avdtp.cs)）：`AvdtpAnswerTimeout` 从 `500 ms` 提升至 `2500 ms`；`MaybeRetryRoutingStartLocked` 改为在收到明确 Reject（如 `BAD_STATE`）后经 `300 ms` 延迟并校验代次（`RetryGeneration`）最多补试 1 次，在 2.5 s 超时后仅当期间收到新的明确唤醒请求（`PendingRoutingStart`）才最多补试 1 次，彻底消除重叠 `AVDTP_START` 风暴；在 `Windows AVDTP START/SUSPEND/CLOSE` 日志补充 `pb` 标志，并记录所有非单包/异常入向 AVDTP 信令帧。
+  - **守护进程按 `Remote` 状态门控 A2DP 唤醒**（[smart_routing.rs](src/daemon/src/smart_routing.rs)、[main.rs](src/daemon/src/main.rs)、[latency_tests.rs](src/daemon/src/smart_routing/latency_tests.rs)）：新增 `should_wake_a2dp_on_hosts`（要求 `!remote()`）与 `should_wake_a2dp_on_idle`；`Action::Claim` 在手机仍为 `Remote` 时不再同步触发 `claim-wake`，先让 `AAP Claim`（同步唤醒 Sniff）与 `0x14` 暂停手机，待 `0x0E` 从 `Remote → Idle` 时由 `idle-after-claim` 干净发出单次 `AVDTP_START`（同时若 `0x0E Idle` 早于 `0x2E` 到达也会立即置 `local_handoff = true` 发 `[PC, phone]` 优先列表，保留来电保护）；手机本就 `Idle` 时仍保持 `claim-wake` 即刻唤醒。
+- **验证与就绪**：`AirPodsBridge.Service` Release 发布 **0 警告、0 错误**；`dsh-harness` 更新场景 17 并新增场景 19 回归测试，`cargo test` **142 项常规测试全部通过、0 失败**（2 项环境测试跳过）；`ntpodsd.exe` Release 构建通过，`git diff --check` 通过。已暂存 `dist\app-staging\ntpodsd.exe`（`33401B8F733839C9`）与 `dist\bridge-staging\`（`AirPodsBridge.Service.dll` `D151809831388D1D`），根目录 `NTPods.exe`（`9F2DB8F29C9B57F6`）无需重建。尚未在真机完成本轮热替换后的 `手机播放视频 → 电脑点播音乐` 复测，待用户双击 `NTPods.exe` 自动热替换后验证是否消除中途无声与扬声器回落。
+
+### 2026-12-15 修复重启/热替换竞态导致双连接失效（reason 0x14 踢线）与“共享设备”状态过滤
+
+- **实测定位（13:42–13:44 日志，对比 10:49/11:16 日志）**：
+  - `ntpods-winui.exe` 与“共享设备”卡片（`MultipointCard`）并未移除；本轮出现“手机和电脑直接断开/重连、UI 看不到同时连接”的直接原因是启动竞态：
+    1. `13:42:34.761` 桥接服务热替换完成并进入 `Running`，但 [Program.cs](src/launcher/Program.cs) 随后固定 `Thread.Sleep(3500)`，导致 `ntpods-winui` 直到 `13:42:38`、`ntpodsd` 直到 `13:42:39.660` 才启动；而 Windows 早在 `13:42:35.528` 就向 AirPods 发起自动重连并于 `13:42:37.830` 建链成功（**比 `ntpodsd` 早 1.83 秒**）。
+    2. 由于建链时 `ntpodsd` 尚未启动，Apple PnP SDP 记录尚未发布，且桥接 `_routingClients` 仅存内存、重启即清空，桥接在 `13:42:37.833`–`13:42:38.894` 将 AirPods 的免提控制当作普通禁用场景回复 `ERROR` 挂断（`Hands-Free decline`）。AirPods 因此将该条链路识别为非 Apple 单主机连接（`phone flags=00 05, pc flags=02 03`）。
+    3. `13:43:31.694` 手机接入时（`phone flags=01 01`），仅 563 ms 后（`13:43:32.257`）AirPods 以 `reason 0x14` 直接踢掉电脑，UI 随即掉回“未连接”并隐藏“共享设备”卡片；5 秒后电脑播音乐触发 `auto-switch` 重新抢回（`13:43:40.059`），表现为“一端连上另一端断开”，且 `13:44:00` 即放回充电仓，上一轮的 `PeerA2dpHeld` / 独立硬件读修复在本次尚未触发过（全过程 0 次 `AirPods AVDTP SUSPEND`）。
+  - 同时发现 `13:42:40` 原本 `0x2E` 里的未连接槽位（`phone flags=00`）也会被发往 UI，容易造成单主机与真双主机混淆；且若桥接后续重启或待机唤醒重建虚拟适配器，`ntpodsd` 此前不会重新发布 Apple PnP SDP。
+- **改动**：
+  - **桥接服务持久化共享路由 + 引导期 Apple PnP SDP**（[ApplePnpSdp.cs](src/bridge/ApplePnpSdp.cs)、[Engine.cs](src/bridge/Engine.cs)、[HciProxy.cs](src/bridge/HciProxy.cs)、[HciProxy.Voice.cs](src/bridge/HciProxy.Voice.cs)、[Pipes.cs](src/bridge/Pipes.cs)）：按设备 MAC 将共享路由标记持久化到 `HKLM\SOFTWARE\AirPodsBridge\Service\SharedRouting`（仅在用户明确关闭实验开关时清除，管道断开仅释放 `PeerA2dpHeld` 不擦除配置），使开机/重启后首条链立即启用免提控制网关不再回 `ERROR`；并在 `Read_BD_ADDR (0x1009)` 完成后且尚无守护进程接管时自动发布引导期 Apple PnP SDP，待 `ntpodsd` 注册自身 SDP 并发送 `SetSharedRouting(true)` 后立即撤回引导句柄避免重复记录。
+  - **守护进程 SDP 重试/重建与真实共享列表过滤**（[main.rs](src/daemon/src/main.rs)）：启动时 `bt::find_airpods()` 若遇虚拟适配器刚就绪短暂为空则自动重试（最多 5 s），并打印 `routing: SDP enabled=true (startup)`；追踪 `experimental_routing_wanted`，在启动时无线电未就绪或桥接从非运行状态恢复到 `running`（虚拟蓝牙重建）时自动重试/重发 Apple PnP SDP 并延后发 `SetSharedRouting` 避免误清桥接引导记录；新增 `visible_multipoint_hosts` 过滤，UI“共享设备”卡片仅显示本机及状态为 `02` 的已连接对端（日志仍完整保留原始 `00/01/02` 标志）。
+  - **启动器消除 3.5 秒盲等**（[Program.cs](src/launcher/Program.cs)）：将热替换桥接后的固定 `Thread.Sleep(3500)` 改为轮询 `AirPodsBridge.Service` 状态管道（首次收到 `Running` 即放行，通常约 250 ms，上限 1500 ms）。
+- **验证与就绪**：`AirPodsBridge.Service` 与 `NTPods.Launcher` Release 构建均 **0 警告、0 错误**；`cargo test` **141 项常规测试全部通过、0 失败**（2 项环境测试跳过，新增 `visible_multipoint_hosts_filters_disconnected_and_pending_peers` 单元测试）；`git diff --check` 通过。已发布根目录 `NTPods.exe`（`9F2DB8F29C9B57F6`），并暂存 `dist\app-staging\ntpodsd.exe`（`50F318726C21BAA5`）及 `dist\bridge-staging\`（`AirPodsBridge.Service.dll` `3526E52A263B7C2A`）。尚未在真机完成本轮热替换后的双连接建立（`02/02`）与双向切换验证（含上一轮 `PeerA2dpHeld` 无声修复的实机验证）。
+
+### 2026-12-15 修复切回电脑时先无声后掉回扬声器（桥接合成完成事件死锁与 AVDTP START 时序修复）
+
+- **实测定位（11:16–11:18 日志）**：
+  - `11:16:50.643` 切手机时，桥接成功吸收了 AirPods 发来的 `AVDTP SUSPEND` 并置 `PeerA2dpHeld = true`；`11:17:03.583` 电脑点击播放音乐，手机视频在 `11:17:04.011` 自动暂停。
+  - **根因 1（导致“先无声、约 2.5 s 后扬声器播放”）**：[RadioLink.cs](src/bridge/RadioLink.cs) 的 `ReadIn` 在 `_eventPipe`（0x81）与 `_aclIn`（0x82）上直接同步阻塞调用 `WinUsb_ReadPipe`。当 `FilterWindowsAcl` 丢弃 Windows 的 A2DP 媒体包并通过 `CompleteDroppedLocked` 把合成的 `0x13 Number_Of_Completed_Packets` 写入 `_eventsOut` 时，没有任何唤醒机制打断阻塞读；同时 [HciProxy.cs](src/bridge/HciProxy.cs) 的 `FeedEventsLocked` 缺少 `_eventsOut.End()`，也会在偶发真实事件与合成 `0x13` 拼接到同一 USB 中断传输时丢失完成计数。本机 Intel AX211 仅有 **4 个 ACL 缓冲区**（`4 x 1021 bytes`），约 90 ms 后 Windows `bthport.sys` 即认为全部 4 个缓冲区耗尽而冻结 ACL 出流，约 2.5 s 后（`11:17:06.246`）`btha2dp` 超时销毁 AirPods 音频端点（`endpoint_active=false`），系统被迫回落到笔记本扬声器。
+  - **根因 2（导致 `our AVDTP START` 连续超时）**：`11:17:03.709` 的首次 `our AVDTP START` 在手机仍处于 `Source::Remote` 时随 `Claim` 同毫秒发出，占住 `OwnLabel` 整整 1 s，导致 `11:17:03.842` 的 `hosts-wake` 被直接丢弃、且 `11:17:04.011` 真正进入 `Idle` 时未再次唤醒，直到 `11:17:04.526` 耳机回弹回手机；此外桥接未跟踪 L2CAP `0x06` 断链，`11:17:06.246` 端点销毁后 `11:17:10.075` 仍向失效通道发送 `START`，且 `AVDTP START/SUSPEND` Reject 错误码误读了第 2 字节（应为第 3 字节 `l2data[3]`）。
+- **改动**：
+  - **桥接硬件读解耦与事件分帧**（[RadioLink.cs](src/bridge/RadioLink.cs)、[HciProxy.cs](src/bridge/HciProxy.cs)）：为 `_eventPipe`（0x81）与 `_aclIn`（0x82）引入独立的后台硬件读线程（首个 Windows IN URB 时惰性启动，缓冲大小与 Windows URB 对齐，遇非掉线瞬态错误自动重试，取消 URB 时不再调用 `WinUsb_AbortPipe` 避免丢包）；`HciProxy` 新增 `TakeOrWait` / `WakeInWaiters` 并在 `FeedEventsLocked` 补齐 `_eventsOut.End()`、在 `CompleteDroppedLocked` / `AnswerWindowsLocked` / `ForwardInboundPduToWindowsLocked` 后即时唤醒等待线程，让合成 `0x13` 与合成 AVDTP 应答在亚毫秒级送达 Windows，彻底消除 4 缓冲耗尽和端点掉落。
+  - **桥接 AVDTP 健壮性与诊断**（[HciProxy.Avdtp.cs](src/bridge/HciProxy.Avdtp.cs)、[RadioLink.cs](src/bridge/RadioLink.cs)）：跟踪双向 L2CAP `0x06` 关闭事件并清理 `link.Avdtp`；将 `AvdtpAnswerTimeout` 缩短至 `500 ms`、`RoutingA2dpWakeCooldownMs` 缩短至 `150 ms`；在 `OwnLabel >= 0` 时记录 `PendingRoutingStart` 并在超时或拒答后自动使用新 Transaction Label 重试（最多 2 次）；修复 `AVDTP START/SUSPEND` Reject 错误码偏移（`l2data[3]`）并拦截 `General Reject (0x01)`；补充 AVDTP 信令收发十六进制及 `PeerA2dpHeld` 丢包汇总日志。
+  - **守护进程唤醒时机**（[smart_routing.rs](src/daemon/src/smart_routing.rs)、[main.rs](src/daemon/src/main.rs)、[latency_tests.rs](src/daemon/src/smart_routing/latency_tests.rs)）：新增 `has_recent_claim` / `is_idle` / `is_local` / `local_plays_only`，在 `0x0E` 从 `Remote → Idle` 且近期有电脑 `Claim` 时立即触发 `idle-after-claim` 唤醒 A2DP，并在 `stuck-claim` 后 `0x2E` 再次翻回 PC 时补发 `hosts-wake`（先发 AAP 抢权再发 A2DP 重启）。
+  - **启动器双目录热替换**（[Program.cs](src/launcher/Program.cs)）：在原有 `dist\bridge-staging` 基础上新增 `dist\app-staging` 自动热替换，双击 `NTPods.exe` 一次即可先关闭旧客户端、同时热替换 `ntpodsd.exe` 与 `AirPodsBridge.Service` 并重启。
+- **验证与就绪**：`AirPodsBridge.Service` 与 `NTPods.Launcher` Release 构建均 **0 警告、0 错误**；`dsh-harness` 补充场景 17–18 回归测试，`cargo test` **140 项常规测试全部通过、0 失败**（2 项环境测试跳过）；`git diff --check` 通过。已发布根目录 `NTPods.exe`（`75D6ECBBFA6CF445`），并将新版守护进程放入 `dist\app-staging\ntpodsd.exe`（`78040AF629FE9260`）、新版桥接放入 `dist\bridge-staging\`（`AirPodsBridge.Service.dll` `462FF34AEFA906AA`）。尚未在真机上完成本轮修复后的双向切换复测，待用户双击 `NTPods.exe` 自动热替换后验证。
+
+### 2026-12-15 修复切回电脑时耳机无声（桥接吸收 AirPods 远端 AVDTP SUSPEND）
+
+- **实测定位（10:50–10:54 日志）**：
+  - 上一轮优化在 `10:50:55`（0.74 s 切回 `Local`）和 `10:53:12`（0.58 s 切回 `Local`）均表现极快，且 `10:53:43` 电脑不暂停切手机时自动暂停并切换成功。
+  - `10:53:48` 手机播放视频、电脑点播音乐切回时：电脑已发出 `Claim` 与 `[PC, phone]` 优先列表，手机视频已暂停、耳机 `0x2E` 变为 `PC=[02 03]` 并切到 `Idle`，但耳机无声且笔记本扬声器也无声。新增的 `service.log` AVDTP 日志直接定位到根因：`10:53:43.482` 切手机时 AirPods 主动向 Windows 发了远端 `AirPods AVDTP SUSPEND SEID 2`，而本机音乐播放器在暂停期间保持 WASAPI 句柄未关闭，导致 Windows `btha2dp` / Intel SST 在用户重新点击播放时**不再发送 `Windows AVDTP START`**（停留在 `WindowsStreaming=False, Streaming=False`），因此 `10:53:49.951` 的 `0x2B` 重启跳过。
+- **改动**：
+  - **桥接服务**（[HciProxy.Avdtp.cs](src/bridge/HciProxy.Avdtp.cs)、[HciProxy.cs](src/bridge/HciProxy.cs)、[HciProxy.Voice.cs](src/bridge/HciProxy.Voice.cs)、[Protocol.cs](src/bridge/Protocol.cs)、[Pipes.cs](src/bridge/Pipes.cs)、[Engine.cs](src/bridge/Engine.cs)）：在开启双主机实验路由且 Windows 正在播流时，对 AirPods 发来的远端 `AVDTP SUSPEND` 改为由桥接直接向 AirPods 回复 `SUSPEND Accept` 并置 `PeerA2dpHeld = true`、在本地丢弃并完成 Windows 媒体帧，不再把远端 `SUSPEND` 透传给 Windows（避免 `btha2dp`/Intel SST 陷入远端挂起死锁；若 Windows 自己后续发出 `AVDTP SUSPEND` 则本地应答并正常清掉 hold）。同时将 `0x2B` 扩展为支持 `forceBounce` 标志（`0` = 仅在 `PeerA2dpHeld`/未激活时立刻发 `AVDTP START` 唤醒，不打断已活跃的流；`1` = 完整 `SUSPEND → START` 重启）。
+  - **守护进程**（[main.rs](src/daemon/src/main.rs)、[driver.rs](src/daemon/src/driver.rs)、[smart_routing.rs](src/daemon/src/smart_routing.rs)）：在电脑 `Claim` 以及 `0x2E` 确认 `local_handoff` 时立刻发 `0x2B (forceBounce=0)` 唤醒被桥接 hold 住的 A2DP 流（无需等到 1.2 s），同时保留 1.2 s 卡死补救的 `forceBounce=1` 兜底。
+  - **启动器**（[Program.cs](src/launcher/Program.cs)）：增强 `dist/bridge-staging` 自动热替换——替换前自动清理旧客户端、设置 `KeepAdapterOnStop=1` 快速停服（使用系统目录 `sc.exe` 并校验 20 s 内真正停止）、替换后自动重启 `AirPodsBridgeService`（等待上限提升至 12 s）并拉起新客户端。
+  - **全面代码审计补充修复**：
+    1. [HciProxy.Avdtp.cs](src/bridge/HciProxy.Avdtp.cs) / [HciProxy.cs](src/bridge/HciProxy.cs)：补全 `AVDTP ABORT (0x0A)` 状态清理；语音链路 `A2dpHeld` 期间收到远端 `AVDTP SUSPEND` 时只应答不叠加 `PeerA2dpHeld`（防止通话后永久静音）；`PeerA2dpHeld` 期间收到远端 `AVDTP START` 本地应答并解除 hold；自发 `AVDTP START` 在途期间若 Windows 挂起或语音启动，收到 Accept 后立刻补发 `SUSPEND` 同步状态；AirPods 拒绝 Windows `AVDTP START` 时同步复位 `WindowsStreaming`。
+    2. [HciProxy.Voice.cs](src/bridge/HciProxy.Voice.cs) / [main.rs](src/daemon/src/main.rs)：切换 `StereoLock` 后 600 ms 自动重同步 `SetSharedRouting`，由桥接即时重检 HFP 网关状态；`service_supervisor` 收到 `Running` 后将 `sync_routing_control` 移入异步线程并消除锁嵌套；`take_local_ack` 窗口放宽至 5 s 且仅在满足输出切换条件时消费，避免单采样音量跌落吞掉确认。
+    3. [smart_routing.rs](src/daemon/src/smart_routing.rs) / [latency_tests.rs](src/daemon/src/smart_routing/latency_tests.rs)：`take_stuck_claim_recovery` 改以 `max(last_claim, idle_since)` 计算 1.2 s（避免手机切电脑途中仅进入 `Idle` 240 ms 就误弹 `SUSPEND → START`）；新增 `take_brief_remote_wake` 处理短于 3 s 的手机提示音结束后持续游戏/视频释放 `PeerA2dpHeld`、`Action::Resume` 同步唤醒 A2DP，以及未到达 `Remote` 的 `peer_handoff` 在 `Idle` 下 3 s 自动超时失效。
+- **验证与就绪**：`cargo test` **138 项常规测试全部通过、0 失败**（2 项环境测试跳过，新增场景 15–16），`AirPodsBridge.Service` 与 `NTPods.Launcher` Release 发布均 **0 警告、0 错误**，`git diff --check` 通过。已替换 `dist/app/ntpodsd.exe`（`A970C0E38A32...`，旧版备份于 `dist/backup-client-20261215-110333`）、重新发布根目录 `NTPods.exe`（`A4EE0C28E783...`），并将新版桥接放入 `dist/bridge-staging/`（`AirPodsBridge.Service.dll` `221B4C056001...`）；用户只需双击 `NTPods.exe` 一次即可自动完成全部热替换与重启。
+
+### 2026-12-15 修复手机停播后电脑切不回来（双向对称优先 + 配额轮次重置 + 透明 A2DP 拉活）
+
+- **日志复盘（10:21–10:26 实测）**：提前调整手机优先级在配额用完前将切手机从 ~2.9 s（2 次回弹）降至 **0.74 s / 0.82 s（0 次回弹）**；同时暴露出手机停播后电脑切不回来的 4 个叠加根因：（1）`0x14` 列表 8 次硬上限按整次连接累计，2.5 分钟后在 `10:24:04` 耗尽，导致 `10:25:19` 切手机恢复回弹且后续彻底发不出 `0x14`；（2）`0x14` 不对称——电脑发 `Claim` 后 AirPods 36–94 ms 回包 `0x2E PC=[02 03], phone=[02 05]`，但 `source == Idle` 仍沿用 `[手机, 电脑]`；（3）`10:21:31.931 source Local` 后 102 ms 收到滞后 `0x2E` 回包误反转优先级并浪费配额；（4）手机短播约 5 s 后 Windows `btha2dp` 尚未超时挂起流，未发新的 `AVDTP_START`，导致 `10:23:30` 卡在 `Idle` 达 33.4 s、`10:25:25` 彻底失声且 `10:25:30` 因 SMTC 状态未重新武装连第二次 `Claim` 都未发。
+- **改动（守护进程 + 桥接双层修复）**：
+  - **守护进程**（[smart_routing.rs](src/daemon/src/smart_routing.rs)、[driver.rs](src/daemon/src/driver.rs)、[main.rs](src/daemon/src/main.rs)）：（1）每次 `0x0E` 确认切换至 `Local`/`Remote` 时重置 `lists` 配额（单轮内仍保留 8 次防风暴上限）；（2）电脑在 `Idle` 发 `Claim` 或 `0x2E` 确认 `PC` 拿回 `HOST_PLAYS`（非通话期间）时立即发 `[电脑, 手机]` `0x14`；（3）过滤 `source Local` 后 1.5 秒内、尚未在 `0x2E` 见过 `local_plays=true` 的滞后对端回包；（4）新增单次 `take_stuck_claim_recovery`（`Idle` 下持续有声且距 `Claim` ≥ 1.2 s 时，通过桥接 `0x2B` 透明拉活 A2DP 并补发一次 `Claim`），并在 `Idle` 静音满 8 个采样（约 960 ms）时即使 SMTC 残留 `playing=true` 也允许重新武装（`Remote`/通话期不受影响）。
+  - **桥接服务**（[Protocol.cs](src/bridge/Protocol.cs)、[Pipes.cs](src/bridge/Pipes.cs)、[Engine.cs](src/bridge/Engine.cs)、[HciProxy.cs](src/bridge/HciProxy.cs)、[HciProxy.Avdtp.cs](src/bridge/HciProxy.Avdtp.cs)）：新增服务管道命令 `Protocol.RestartA2dp = 0x2B`（`0x2B + u64 LE MAC`），在非通话/非语音链路且 Windows 正在播流时透明执行 `AVDTP SUSPEND → START`（若固件已停流或回 `BAD_STATE 0x31` 则直接补发 `START`，冷却 1.5 s）；同时在 `service.log` 增加 Windows 与 AirPods 双向 `AVDTP START/SUSPEND/CLOSE` 及拒绝码日志。
+- **验证与部署**：主助手完成守护进程与桥接核心改动，桌面端 `dsh-harness` 在 [latency_tests.rs](src/daemon/src/smart_routing/latency_tests.rs) 补充 5 项回归测试（场景 10–14：10 轮切换配额重置、对称提前切回电脑与通话保护、102 ms 滞后 `0x2E` 过滤、1.2 s 卡死单次补救及 `Idle` 下 SMTC 残留重武装、1 s 在途 Claim 防误翻），另增 `driver.rs` 的 `0x2B` 编码测试。`cargo test` **136 项常规测试全部通过、0 失败**（2 项环境测试跳过）；`AirPodsBridge.Service` Release 构建 **0 警告、0 错误**。10:49 经用户确认后通过 [apply-routing-update.ps1](scripts/apply-routing-update.ps1)（同时兼容 Windows PowerShell 5.1）完成本机备份与替换，旧版备份于 `dist/backup-20261215-104857`；已核对线上文件与暂存/Release 产物 SHA-256 一致（`dist/app/ntpodsd.exe` `6FE096B40C49...`、`dist/bridge/AirPodsBridge.Service.exe` `0210B1918A48...`、`dist/bridge/AirPodsBridge.Service.dll` `341870C54668...`），`AirPodsBridgeService` 已恢复 `Running` 并正常接管蓝牙适配器。
+- **未验证项**：待双击 `NTPods.exe` 启动客户端后，在真机复测连续多轮（>5 轮）`PC ↔ iPhone` 切换、手机短播约 5 秒后切回电脑的耗时，以及 `service.log` 中 `AVDTP START/SUSPEND` 与 `0x2B` 透明拉活表现。
+
+### 2026-12-15 提前调整手机优先级（0x2E 切换信号）
+
+- **改动**：基于 09:31–09:32 实测日志（`phone=[02 03]`、`PC=[02 05]` 比首次 `0x0E Remote` 早约 1.09–1.14 秒），在 [smart_routing.rs](src/daemon/src/smart_routing.rs) 中同时解析 `0x2E` 本机与对端 `flags`。当双端保持 `02/02` 连接且 `HOST_PLAYS`（bit 1）明确切给对端、同时本机无 1 秒内未确认的 `Claim` 在途时，立即发出 `[手机, 电脑]` 的 `0x14` 优先列表并保留双连接；若此时电脑持续出声则解除武装，避免在 `0x2E → Idle → Remote` 间隙误发 `Claim`，仍只由确认后的 `0x0E Remote` 决定是否暂停本机播放器。单凭列表顺序变动（对端无 `HOST_PLAYS` 位）、非 `02/02` 连接均不触发，通话保护与每会话 8 次列表上限保持不变。
+- **验证**：主助手完成状态机实现，桌面端 `dsh-harness` 在 [latency_tests.rs](src/daemon/src/smart_routing/latency_tests.rs) 补充 5 项回归测试（覆盖 09:31–09:32 实测序列、静音态切手机、纯列表重排防误触发、非 `02/02` 与通话保护、手机结束后电脑新播放恢复优先）。`cargo test` **130 项常规测试全部通过、0 失败**（2 项环境相关测试跳过）；已构建 Release `ntpodsd.exe`。
+- **部署**：10:20 经用户关闭客户端后完成本机替换，旧版 `ntpodsd.exe` 备份于 `dist/backup-client-20261215-102019`；已核对 `dist/app/ntpodsd.exe` 与 Release 产物 SHA-256 一致（`CBEBC2E4E0EC...`），`ntpods-winui` 文件已是最新无需改动，`AirPodsBridgeService` 保持运行未重启。
+- **未验证项**：待重新启动客户端后在真机复测切回手机的实际等待耗时，以及此前观察到的两次 `Remote → Idle` 短暂抖动是否随提前发送 `0x14` 而减少或消除。
+
+### 2026-12-15 排查 iPhone 播放未接管
+
+- **首次记录**　北京时间 09:29:34 和 09:30:47 的设备表均显示电脑 `02`、手机 `00`。这段连接内未记录手机音源或电脑主动请求播放权。旧版在 08:23 和 08:57 也出现过相同的设备表状态。
+- **复测**　09:31:38 双端均为 `02`。09:31:44 手机接管，09:31:52 电脑接管，09:32:02 再次报告手机音源。09:32:12 和 09:32:23 又记录一次电脑到手机的变化。同一会话中 `check-routing.ps1` 结果为 `BIDIRECTIONAL`，桥接日志未见电脑链路断开。用户确认这轮戴上耳机后 iPhone 自动加入，两端能正常切换，但切回手机较慢。
+- **延迟定位**　以设备表中手机标记变成 `02 03`、电脑变成 `02 05` 的时刻为起点，两次到首次 `Remote` 分别为 1.088 和 1.135 秒。其间程序仍保留电脑优先顺序。随后均出现两次短暂的 `Remote → Idle`，到本轮连续的手机音源报告分别为 2.932 和 2.898 秒。两次手机优先列表均在首次 `Remote` 后 0 至 2 毫秒发出，会话当时累计只发出 4 和 6 次，未达到 8 次上限。设备表的变化能否安全用于提前调整顺序还需单独验证。
+- **范围**　更新排查说明，未改代码、设置或服务。Windows 日志不能说明第一轮手机没有加入的具体原因，也不能用音源通知测出从手机点播放到实际听见声音的延迟。
 
 ### 2026-12-15 修复复核发现的 4 项时序问题并更新本机客户端
 

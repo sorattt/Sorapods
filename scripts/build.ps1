@@ -105,8 +105,8 @@ try {
     # -----------------------------------------------------------------------
     # 1) AirPodsBridge.Service (.NET)  ->  dist/bridge/
     # -----------------------------------------------------------------------
-    Write-Step '构建 1/4：AirPodsBridge.Service (.NET, win-x64, framework-dependent)'
-    & dotnet publish $BridgeProj -c Release -r win-x64 --self-contained false -o $DistBridge
+    Write-Step '构建 1/4：AirPodsBridge.Service (.NET, win-x64, self-contained)'
+    & dotnet publish $BridgeProj -c Release -r win-x64 --self-contained true -o $DistBridge
     if ($LASTEXITCODE -ne 0) { Fail "dotnet publish (bridge) 失败，退出码 $LASTEXITCODE。" }
     Show-Artifact (Join-Path $DistBridge 'AirPodsBridge.Service.exe') 'AirPodsBridge.Service.exe'
 

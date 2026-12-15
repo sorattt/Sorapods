@@ -15,8 +15,10 @@ internal sealed partial class HciProxy
     private const ushort AapPsm = 0x1001;
     private const ushort FirstCid = 0x7F40;
     private const ushort OurMtu = Protocol.MaxAapPacket;
-    // Controller ACL buffers our own packets may hold at once.
-    private const int MaxOursOutstanding = 1;
+    // Controller ACL buffers our own packets may hold at once (capped to half of controller buffers).
+    private const int MaxOursOutstanding = 2;
+    private const ushort OpcodeExitSniffMode = 0x0804;
+    private const long ExitSniffCooldownMs = 500;
     // Windows' ACL OUT waiting this long for controller buffers is logged as a stall.
     private const int StalledBuffersMs = 500;
 
@@ -53,6 +55,8 @@ internal sealed partial class HciProxy
     private byte[] _aclOurs = [];
     private int _aclOursHave;
     private readonly ByteQueue _aclOut = new();
+    private int _eventsWaiters;
+    private int _aclWaiters;
     // Bulk IN is parsed as ACL only after an HCI_Reset completed.
     private bool _aclFramed;
     // Send time of Windows' unanswered command (0 = none pending) and the controller's last reported version.
@@ -66,6 +70,9 @@ internal sealed partial class HciProxy
     /// Raised on a thread-pool thread.
     /// </summary>
     public event Action<string>? ControllerTrouble;
+
+    /// <summary>Raised when Windows finishes Read_BD_ADDR on the virtual radio (under the proxy lock; return at once).</summary>
+    public event Action? RadioReady;
 
     // Open SCO/eSCO (call audio) links: handle -> device address.
     private readonly Dictionary<int, ulong> _scoLinks = [];
@@ -260,6 +267,10 @@ internal sealed partial class HciProxy
                 Log.Warn("hci", $"incomplete event dropped ({_eventHave} bytes of 0x{_event[0]:X2})");
                 _eventHave = 0;
             }
+            if (_eventsOut.ChunkCount > 0)
+            {
+                NotifyEventsOutLocked();
+            }
         }
     }
 
@@ -277,6 +288,7 @@ internal sealed partial class HciProxy
                 if (OnEventLocked(_event[.._eventHave]) is { } keep)
                 {
                     _eventsOut.Add(keep);
+                    _eventsOut.End();
                 }
                 _eventHave = 0;
             }
@@ -294,6 +306,7 @@ internal sealed partial class HciProxy
                 // there during firmware download): passed through as is, and it answers the pending command.
                 _aclOut.Add(data.ToArray());
                 _aclOut.End();
+                NotifyAclOutLocked();
                 Volatile.Write(ref _commandSentAt, 0);
                 return;
             }
@@ -336,6 +349,10 @@ internal sealed partial class HciProxy
                     FinishAclLocked();
                 }
             }
+            if (_aclOut.ChunkCount > 0)
+            {
+                NotifyAclOutLocked();
+            }
         }
     }
 
@@ -348,12 +365,125 @@ internal sealed partial class HciProxy
         }
     }
 
+    /// <summary>
+    /// Moves queued event or ACL bytes for Windows into <paramref name="dest"/>, waiting until either hardware data
+    /// or synthetic proxy packets (e.g. completed-packet events or answered AVDTP replies) are queued, or
+    /// <paramref name="stop"/> becomes true.
+    /// </summary>
+    public int TakeOrWait(bool events, Span<byte> dest, Func<bool> stop, out bool ended)
+    {
+        ended = false;
+        if (dest.Length == 0)
+        {
+            return 0;
+        }
+        ByteQueue queue = events ? _eventsOut : _aclOut;
+        lock (_gate)
+        {
+            while (true)
+            {
+                if (stop())
+                {
+                    return 0;
+                }
+                int n = queue.Take(dest, out ended);
+                if (n > 0)
+                {
+                    return n;
+                }
+                if (events)
+                {
+                    _eventsWaiters++;
+                }
+                else
+                {
+                    _aclWaiters++;
+                }
+                try
+                {
+                    Monitor.Wait(_gate, 50);
+                }
+                finally
+                {
+                    if (events)
+                    {
+                        _eventsWaiters--;
+                    }
+                    else
+                    {
+                        _aclWaiters--;
+                    }
+                }
+            }
+        }
+    }
+
+    /// <summary>Wakes threads waiting in <see cref="TakeOrWait"/> (on URB cancellation, hardware error, or stop).</summary>
+    public void WakeInWaiters()
+    {
+        lock (_gate)
+        {
+            if (_eventsWaiters > 0 || _aclWaiters > 0)
+            {
+                Monitor.PulseAll(_gate);
+            }
+        }
+    }
+
+    /// <summary>Number of queued chunks waiting for Windows on the event or ACL IN queue (for backpressure).</summary>
+    public int QueuedChunks(bool events)
+    {
+        lock (_gate)
+        {
+            return (events ? _eventsOut : _aclOut).ChunkCount;
+        }
+    }
+
+    private void NotifyEventsOutLocked()
+    {
+        if (_eventsWaiters > 0)
+        {
+            Monitor.PulseAll(_gate);
+        }
+    }
+
+    private void NotifyAclOutLocked()
+    {
+        if (_aclWaiters > 0)
+        {
+            Monitor.PulseAll(_gate);
+        }
+    }
+
+    /// <summary>True when <paramref name="aclFragment"/> is an outbound L2CAP packet targeting a link's AVDTP signaling CID.</summary>
+    public bool IsAvdtpSignalingPacket(ReadOnlySpan<byte> aclFragment)
+    {
+        if (aclFragment.Length < 8)
+        {
+            return false;
+        }
+        int handle = BinaryPrimitives.ReadUInt16LittleEndian(aclFragment) & 0x0FFF;
+        ushort cid = BinaryPrimitives.ReadUInt16LittleEndian(aclFragment[6..]);
+        lock (_gate)
+        {
+            return _links.TryGetValue(handle, out Link? link) && link.Avdtp is { } a && cid == a.SignalRemote;
+        }
+    }
+
     /// <summary>Returns bytes from <see cref="Take"/> whose transfer Windows cancelled, for the next one.</summary>
     public void PutBack(bool events, byte[] data, bool ended)
     {
         lock (_gate)
         {
             (events ? _eventsOut : _aclOut).PutBack(data, ended);
+            if (events)
+            {
+                NotifyEventsOutLocked();
+            }
+            else
+            {
+                NotifyAclOutLocked();
+            }
         }
     }
 
@@ -390,10 +520,15 @@ internal sealed partial class HciProxy
                         || (cid == 0x0001 && SignalingIsOursLocked(link, head[8..]))
                         || (cid == 0x0001 && (link.Aap is not null || link.Decline is not null || link.Ids.Count > 0) && HasSeveralCommands(head))
                         || IsOwnAvdtpAnswer(link, cid, head[8..])
-                        || IsLowLatencyAvdtpInspectLocked(link, cid, head[8..]);
+                        || IsLowLatencyAvdtpInspectLocked(link, cid, head[8..])
+                        || IsPeerAvdtpControlToAbsorbLocked(link, cid, head[8..]);
                     if (cid == 0x0001 && !link.InboundOurs)
                     {
                         NoteInboundSignalingLocked(link, head[8..]);
+                    }
+                    else if (!link.InboundOurs && link.Avdtp is { } inboundAvdtp && cid == inboundAvdtp.SignalLocal)
+                    {
+                        NoteInboundAvdtpLocked(link, inboundAvdtp, head[8..]);
                     }
                     if (cid == 0x0001 && !link.InboundOurs && link.Ids.Count > 0 && head.Length >= 10)
                     {
@@ -458,6 +593,8 @@ internal sealed partial class HciProxy
     {
         private readonly Queue<byte[]> _chunks = new();
         private int _offset;
+
+        public int ChunkCount => _chunks.Count;
 
         public void Add(byte[] chunk)
         {
@@ -582,8 +719,9 @@ internal sealed partial class HciProxy
             {
                 needed += CountedLocked(f);
             }
+            int maxOurs = _aclBuffers > 0 ? Math.Max(1, Math.Min(MaxOursOutstanding, _aclBuffers / 2)) : MaxOursOutstanding;
             if (_aclBuffers != 0 && needed != 0
-                && (_outstanding + needed > _aclBuffers || OursOutstandingLocked() + needed > Math.Max(MaxOursOutstanding, needed)))
+                && (_outstanding + needed > _aclBuffers || OursOutstandingLocked() + needed > Math.Max(maxOurs, needed)))
             {
                 return false;
             }
@@ -784,9 +922,38 @@ internal sealed partial class HciProxy
                 link.MicStreaming = start;
                 link.MicChangedAt = Environment.TickCount64;
             }
+            if (link.PowerMode == 2 && (IsRoutingControlPacket(packet) || (link.PeerA2dpHeld && packet.Length <= 32)))
+            {
+                ExitSniffModeLocked(link, IsRoutingControlPacket(packet) ? "AAP routing control" : "AAP during peer hold");
+            }
             SendL2capLocked(link, ch.RemoteCid, packet);
             return true;
         }
+    }
+
+    // AAP 0x14 (priority list) or 0x09 0x00 0x06 (PC playback claim).
+    private static bool IsRoutingControlPacket(ReadOnlySpan<byte> p) =>
+        p.Length >= 7 && p[0] == 0x04 && p[2] == 0x04 && p[5] == 0x00
+            && (p[4] == 0x14 || (p[4] == 0x09 && p[6] == 0x06));
+
+    private void ExitSniffModeLocked(Link link, string why)
+    {
+        if (link.Le || link.PowerMode != 2 || _sendCommand is null || OwnCommandPending)
+        {
+            return;
+        }
+        long now = Environment.TickCount64;
+        if (link.LastExitSniffAt != 0 && now - link.LastExitSniffAt < ExitSniffCooldownMs)
+        {
+            return;
+        }
+        link.LastExitSniffAt = now;
+        var command = new byte[5];
+        BinaryPrimitives.WriteUInt16LittleEndian(command, OpcodeExitSniffMode);
+        command[2] = 2;
+        BinaryPrimitives.WriteUInt16LittleEndian(command.AsSpan(3), (ushort)link.Handle);
+        Log.Info("hci", $"{link.Address:X12}: exiting Sniff Mode (0x0804) on ACL handle 0x{link.Handle:X3} ({why})");
+        SendOwnCommandLocked(command);
     }
 
     // The app's AAP 0x58 mic START (true) or STOP (false), else null.
@@ -1056,6 +1223,21 @@ internal sealed partial class HciProxy
                     }
                     break;
                 }
+            case 0x14 when e.Length >= 8 && e[2] == 0:
+                {
+                    int handle = BinaryPrimitives.ReadUInt16LittleEndian(e.AsSpan(3)) & 0x0FFF;
+                    if (_links.TryGetValue(handle, out Link? link))
+                    {
+                        byte prev = link.PowerMode;
+                        link.PowerMode = e[5];
+                        if (link.AapDevice && prev != e[5])
+                        {
+                            ushort interval = BinaryPrimitives.ReadUInt16LittleEndian(e.AsSpan(6));
+                            Log.Info("hci", $"{link.Address:X12}: link mode {prev} -> {e[5]} (interval={interval} slots / {interval * 0.625:0.0} ms)");
+                        }
+                    }
+                    break;
+                }
             case 0x13 when e.Length >= 3 && e.Length >= 3 + (4 * e[2]):
                 return OnCompletedPacketsLocked(e);
         }
@@ -1079,6 +1261,7 @@ internal sealed partial class HciProxy
         else if (opcode == 0x1009 && e.Length >= 12)
         {
             _localAddress = ReadAddress(e.AsSpan(6));
+            RadioReady?.Invoke();
         }
         else if (opcode is 0x2002 or 0x2060 && e.Length >= 9)
         {
@@ -1360,6 +1543,7 @@ internal sealed partial class HciProxy
                 windows.CopyTo(frame, 8);
                 _aclOut.Add(frame);
                 _aclOut.End();
+                NotifyAclOutLocked();
             }
         }
         else if (link.Aap is { IsOpen: true } ch && cid == ch.LocalCid)
@@ -1879,6 +2063,10 @@ internal sealed partial class HciProxy
         public ulong Address { get; } = address;
         public bool Le { get; } = le;
         public bool Encrypted;
+        /// <summary>HCI Link Power Mode from HCI_Mode_Change (0x14): 0 = Active, 1 = Hold, 2 = Sniff.</summary>
+        public byte PowerMode;
+        /// <summary>Environment.TickCount64 of the last HCI_Exit_Sniff_Mode (0x0804) we issued on this link.</summary>
+        public long LastExitSniffAt;
         /// <summary>Call audio (SCO/eSCO) is being set up or is up on this link.</summary>
         public bool CallAudio;
         /// <summary>The app's last mic write was START (the AirPods' mic streams over AAP).</summary>
@@ -1919,6 +2107,8 @@ internal sealed partial class HciProxy
         public readonly HashSet<ushort> AvdtpIncoming = [];
         /// <summary>The A2DP stream is held for our voice link; the rest of a dropped media PDU is dropped too.</summary>
         public bool A2dpHeld;
+        /// <summary>AirPods sent AVDTP SUSPEND during dual-host handoff; answered here so Windows' btha2dp stays alive.</summary>
+        public bool PeerA2dpHeld;
         /// <summary>The hold only restarts the stream after the AirPods' mic stopped: released once SUSPEND is done.</summary>
         public bool A2dpRestart;
         public bool DroppingPdu;

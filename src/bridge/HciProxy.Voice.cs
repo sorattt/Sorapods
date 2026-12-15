@@ -82,28 +82,114 @@ internal sealed partial class HciProxy
     /// <summary>HD voice is on for the pair (set by the engine).</summary>
     public Func<ulong, bool> HdVoiceOn { get; set; } = static _ => false;
 
-    // While sharing, answer the earbuds' HFP signalling even under Stereo Lock.
-    // This keeps the service-level connection only. No SCO, mic or HD voice
-    // request is created here, and the setting is never written to the registry.
+    /// <summary>Persisted shared-routing opt-in for the pair (survives bridge restart / boot before ntpodsd attaches).</summary>
+    public Func<ulong, bool> SharedRoutingOn { get; set; } = static _ => false;
+
+    // Live clients requesting shared-routing control (e.g. ntpodsd). Active clients govern
+    // PeerA2dpHeld absorption (only hold Windows A2DP while a daemon is alive to wake it),
+    // while persisted SharedRoutingOn keeps the HFP service-level gateway ready from boot.
     private readonly Dictionary<object, ulong> _routingClients = [];
+    // Live clients indicating that a confirmed dual-host peer (e.g. iPhone) currently owns
+    // routing priority so Windows' raw AVDTP START should wait for AAP Claim first.
+    private readonly Dictionary<object, ulong> _peerAudioHoldClients = [];
+
+    public int RoutingClientCount
+    {
+        get
+        {
+            lock (_gate)
+            {
+                return _routingClients.Count;
+            }
+        }
+    }
 
     private bool WantsGatewayLocked(ulong address) =>
-        _routingClients.ContainsValue(address) || HdVoiceOn(address);
+        _routingClients.ContainsValue(address) || SharedRoutingOn(address) || HdVoiceOn(address);
 
-    public void SetSharedRouting(object client, ulong address)
+    public void SetSharedRouting(object client, ulong address, ulong disabledAddress = 0)
     {
         lock (_gate)
         {
             ulong previous = _routingClients.GetValueOrDefault(client);
-            if (previous == address) return;
+            if (address != 0 && previous == address)
+            {
+                // Re-check gateway state after Windows' Hands-Free setting (Stereo Lock) changed.
+                HdVoiceChanged(address);
+                return;
+            }
             bool wasShared = address != 0 && _routingClients.ContainsValue(address);
             _routingClients.Remove(client);
+            if (address == 0)
+            {
+                _peerAudioHoldClients.Remove(client);
+            }
             if (address != 0) _routingClients[client] = address;
-            if (previous != 0 && !_routingClients.ContainsValue(previous))
-                HdVoiceChanged(previous);
+
+            ulong releaseAddr = previous != 0 ? previous : disabledAddress;
+            if (releaseAddr != 0 && releaseAddr != address && !_routingClients.ContainsValue(releaseAddr))
+            {
+                ReleasePeerA2dpHoldLocked(releaseAddr);
+                HdVoiceChanged(releaseAddr);
+            }
             if (address != 0 && !wasShared)
                 HdVoiceChanged(address);
             Log.Info("hfp", $"Shared routing control requested: {address != 0}");
+        }
+    }
+
+    /// <summary>Updates whether the confirmed dual-host peer currently owns routing for <paramref name="address"/>.</summary>
+    public void SetPeerAudioHold(object client, ulong address, byte mode)
+    {
+        lock (_gate)
+        {
+            if (address == 0)
+            {
+                return;
+            }
+            bool had = _peerAudioHoldClients.ContainsValue(address);
+            if (mode == 1)
+            {
+                _peerAudioHoldClients[client] = address;
+                if (!had)
+                {
+                    Log.Info("a2dp", $"{address:X12}: peer-owned dual-host hold enabled (Windows AVDTP START waits for AAP Claim)");
+                }
+                return;
+            }
+            _peerAudioHoldClients.Remove(client);
+            bool stillHeld = _peerAudioHoldClients.ContainsValue(address);
+            if (had && !stillHeld)
+            {
+                Log.Info("a2dp", $"{address:X12}: peer-owned dual-host hold cleared (mode={mode})");
+            }
+            if (mode == 0 && !stillHeld)
+            {
+                ReleasePeerA2dpHoldLocked(address);
+            }
+        }
+    }
+
+    /// <summary>Called when a Status pipe client disconnects: drops its live claim and releases any held A2DP stream without erasing persisted settings.</summary>
+    public void ClearSharedRoutingClient(object client)
+    {
+        lock (_gate)
+        {
+            ulong heldPrevious = _peerAudioHoldClients.Remove(client, out ulong h) ? h : 0;
+            bool hadRouting = _routingClients.Remove(client, out ulong previous);
+            if (!hadRouting || previous == 0)
+            {
+                if (heldPrevious != 0 && !_peerAudioHoldClients.ContainsValue(heldPrevious))
+                {
+                    ReleasePeerA2dpHoldLocked(heldPrevious);
+                }
+                return;
+            }
+            if (!_routingClients.ContainsValue(previous))
+            {
+                ReleasePeerA2dpHoldLocked(previous);
+                HdVoiceChanged(previous);
+            }
         }
     }
 
@@ -712,6 +798,14 @@ internal sealed partial class HciProxy
 
     private void OnOwnStatusLocked(int opcode, byte status)
     {
+        if (opcode == OpcodeExitSniffMode)
+        {
+            if (status != 0)
+            {
+                Log.Info("hci", $"HCI_Exit_Sniff_Mode (0x0804) status 0x{status:X2}");
+            }
+            return;
+        }
         if (_voiceLink is not { Voice: { } v } link || status == 0)
         {
             return;

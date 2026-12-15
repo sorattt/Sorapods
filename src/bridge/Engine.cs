@@ -51,13 +51,17 @@ internal sealed class Engine
     private static readonly TimeSpan AdapterResetWindow = TimeSpan.FromHours(24);
     // Hd: the mic carries HD voice (a model without the stereo mic), named "HD" instead of "A2DP".
     private (ulong Address, string Name, bool Hd)? _micWanted;
+    private readonly ApplePnpSdp _bootstrapSdp = new();
+    private int _sdpGeneration;
 
     public Engine()
     {
         _hci.HdVoiceOn = HdVoiceOn;
+        _hci.SharedRoutingOn = SharedRoutingOn;
         _hci.SetLowLatency(LowLatencyOn());
-        // Not on the event pipe thread: a detach runs usbip.exe.
+        // Not on the event pipe thread: a detach runs usbip.exe and SDP registration does WinSock I/O.
         _hci.AclChanged += address => ThreadPool.QueueUserWorkItem(_ => OnAclChanged(address));
+        _hci.RadioReady += () => ThreadPool.QueueUserWorkItem(_ => OnRadioReady());
         _status = new StatusPipeServer(this);
         _micPipe = new MicPipeServer(this);
         _aapPipe = new AapPipeServer(_hci);
@@ -296,6 +300,8 @@ internal sealed class Engine
         _supervisor?.Join(10000);
         _micThread?.Join(5000);
         _server?.Dispose();
+        Interlocked.Increment(ref _sdpGeneration);
+        _bootstrapSdp.Dispose();
         if (restoreNative)
         {
             RestoreNative();
@@ -449,9 +455,124 @@ internal sealed class Engine
         _hci.HdVoiceChanged(address);
     }
 
+    private const string SharedRoutingKey = RadioDriver.StateKey + @"\SharedRouting";
+
+    public static bool SharedRoutingOn(ulong address)
+    {
+        using RegistryKey? key = Registry.LocalMachine.OpenSubKey(SharedRoutingKey);
+        return key?.GetValue($"{address:X12}") is 1;
+    }
+
+    public static bool HasAnySharedRouting()
+    {
+        using RegistryKey? key = Registry.LocalMachine.OpenSubKey(SharedRoutingKey);
+        if (key is null)
+        {
+            return false;
+        }
+        foreach (string name in key.GetValueNames())
+        {
+            if (key.GetValue(name) is 1)
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
     public void DisconnectAcl(ulong address) => _hci.DisconnectAcl(address);
 
-    public void SetSharedRouting(object client, ulong address) => _hci.SetSharedRouting(client, address);
+    public void SetSharedRouting(object client, ulong address, bool enabled)
+    {
+        if (address != 0)
+        {
+            using RegistryKey key = Registry.LocalMachine.CreateSubKey(SharedRoutingKey);
+            if (enabled)
+            {
+                key.SetValue($"{address:X12}", 1, RegistryValueKind.DWord);
+            }
+            else
+            {
+                key.DeleteValue($"{address:X12}", throwOnMissingValue: false);
+            }
+        }
+        _hci.SetSharedRouting(client, enabled ? address : 0, disabledAddress: enabled ? 0 : address);
+        if (enabled)
+        {
+            // ntpodsd already holds its own Apple PnP SDP record before sending SetSharedRouting(true).
+            Interlocked.Increment(ref _sdpGeneration);
+            _bootstrapSdp.Unregister("handed off to daemon");
+        }
+        else if (!HasAnySharedRouting())
+        {
+            Interlocked.Increment(ref _sdpGeneration);
+            _bootstrapSdp.Unregister("shared routing disabled");
+        }
+    }
+
+    public void ClearSharedRoutingClient(object client)
+    {
+        _hci.ClearSharedRoutingClient(client);
+        if (!_stop.IsCancellationRequested && _running.IsSet && _hci.RoutingClientCount == 0 && HasAnySharedRouting())
+        {
+            // If ntpodsd exited while the bridge stays up, keep Apple PnP SDP published after a short grace window.
+            ScheduleBootstrapSdp("daemon disconnected", delayMs: 600);
+        }
+    }
+
+    private void OnRadioReady()
+    {
+        if (_stop.IsCancellationRequested)
+        {
+            return;
+        }
+        // Any handle from a previous virtual radio instance is stale after HCI Reset.
+        _bootstrapSdp.Unregister("radio reset", silentOnError: true);
+        if (_hci.RoutingClientCount == 0 && HasAnySharedRouting())
+        {
+            ScheduleBootstrapSdp("radio ready", delayMs: 150);
+        }
+    }
+
+    private void ScheduleBootstrapSdp(string why, int delayMs)
+    {
+        int gen = Interlocked.Increment(ref _sdpGeneration);
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                if (delayMs > 0)
+                {
+                    await Task.Delay(delayMs, _stop.Token).ConfigureAwait(false);
+                }
+                int lastErr = 0;
+                for (int attempt = 0; attempt < 15; attempt++)
+                {
+                    if (_stop.IsCancellationRequested
+                        || Volatile.Read(ref _sdpGeneration) != gen
+                        || !_running.IsSet
+                        || _hci.RoutingClientCount > 0
+                        || !HasAnySharedRouting())
+                    {
+                        return;
+                    }
+                    if (_bootstrapSdp.TryRegister(why, out lastErr))
+                    {
+                        return;
+                    }
+                    await Task.Delay(200, _stop.Token).ConfigureAwait(false);
+                }
+                Log.Warn("sdp", $"bootstrap Apple PnP SDP registration failed ({why}, last WSA error {lastErr})");
+            }
+            catch (OperationCanceledException)
+            {
+            }
+        });
+    }
+
+    public void RestartA2dp(ulong address, bool forceBounce = true) => _hci.RestartA2dp(address, forceBounce);
+
+    public void SetPeerAudioHold(object client, ulong address, byte mode) => _hci.SetPeerAudioHold(client, address, mode);
 
     /// <summary>Low-latency A2DP mode: mask AAC in AVDTP capability replies so Windows picks SBC.</summary>
     public static bool LowLatencyOn()
@@ -836,6 +957,8 @@ internal sealed class Engine
             watch.Dispose();
         }
         _running.Reset();
+        Interlocked.Increment(ref _sdpGeneration);
+        _bootstrapSdp.Unregister("radio detached", silentOnError: true);
         DetachMic();
         if (!_stop.IsCancellationRequested)
         {

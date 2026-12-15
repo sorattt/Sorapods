@@ -1,4 +1,4 @@
-#requires -Version 7.0
+#requires -Version 5.1
 #requires -RunAsAdministrator
 # Deploy the staged builds without changing audio profile or device settings.
 [CmdletBinding()]

@@ -39,6 +39,12 @@ namespace AirPodsBridge.Service;
 ///     device so Windows and the AirPods truly drop the link (even when Intel SST ignores KSPROPERTY_ONESHOT_DISCONNECT).
 ///   app -> service: 0x29 + u8 (1 on, 0 off) = low-latency A2DP mode (kept across restarts). With it on, the proxy masks
 ///     AAC in AVDTP GET_(ALL_)CAPABILITIES replies so Windows negotiates low-latency SBC instead of buffered AAC.
+///   app -> service: 0x2B + u64 address [+ u8 forceBounce] = restart or wake the A2DP stream while Windows streams
+///     (forceBounce=0 wakes a peer-suspended/inactive stream with AVDTP START; forceBounce=1 or omitted also bounces
+///     an active stream via AVDTP SUSPEND -> START). Used when reclaiming audio in dual-host mode.
+///   app -> service: 0x2C + u64 address + u8 mode = dual-host peer audio ownership hint (1 = peer currently owns
+///     routing so Windows' raw AVDTP START is held locally until AAP Claim + RestartA2dp; 2 = PC now owns routing,
+///     stop holding future Windows STARTs without auto-starting; 0 = disabled, stop holding and release any held stream).
 ///   (No online update channel: this bridge is pure local use and makes no network requests.)
 /// </summary>
 internal static class Protocol
@@ -68,6 +74,10 @@ internal static class Protocol
     public const byte SetLowLatency = 0x29;
     // 0x2A + u64 LE address + u8 enabled. Valid only for this status pipe's lifetime.
     public const byte SetSharedRouting = 0x2A;
+    // 0x2B + u64 LE address [+ u8 forceBounce]. Wake a peer-suspended stream or bounce A2DP.
+    public const byte RestartA2dp = 0x2B;
+    // 0x2C + u64 LE address + u8 mode (0=off+release, 1=hold Windows START for peer, 2=off without auto-start).
+    public const byte SetPeerAudioHold = 0x2C;
 
     public const int MaxAapPacket = 1691;
     public const int MaxPcm = 65536;

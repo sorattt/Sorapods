@@ -7,6 +7,7 @@ using System.IO.Pipes;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
+using Microsoft.Win32;
 
 namespace NTPods.Launcher;
 
@@ -55,6 +56,7 @@ internal static class Program
     private const string MainWindowTitle = "NTPods";
     private const string WinUIWindowClass = "WinUIDesktopWin32WindowClass";
     private const string CommandsPipeName = "NTPods-cmds";
+    private const string BridgeStatusPipeName = "AirPodsBridge.Service";
 
     [STAThread]
     private static int Main(string[] args)
@@ -87,8 +89,21 @@ internal static class Program
             }
         }
 
-        // ---- 若存在待更新的桥接服务包（dist\bridge-staging），利用当前管理员权限自动热替换 ----
-        ApplyStagedBridgeUpdateIfPresent(baseDir);
+        // ---- 若存在待更新的桥接服务包（dist\bridge-staging）或客户端包（dist\app-staging），
+        //      利用当前管理员权限自动热替换 ----
+        bool appStaged = HasStagedAppUpdate(baseDir);
+        bool bridgeStaged = HasStagedBridgeUpdate(baseDir);
+        if ((appStaged || bridgeStaged) && !isRestart)
+        {
+            // 先温和结束旧客户端，释放 dist\app 文件锁并避免服务重启后托盘停留在旧状态。
+            int cleanupResult = ForceCleanupExistingInstances();
+            if (cleanupResult != 0)
+            {
+                return cleanupResult;
+            }
+        }
+        bool appUpdated = appStaged && ApplyStagedAppUpdateIfPresent(baseDir);
+        bool bridgeUpdated = bridgeStaged && ApplyStagedBridgeUpdateIfPresent(baseDir);
 
         // ---- 确保后台服务在运行 ------------------------------------------
         if (!EnsureServiceRunning())
@@ -96,9 +111,15 @@ internal static class Program
             // 用户在“未检测到服务”提示里选择了“否”：直接退出。
             return 0;
         }
+        if (bridgeUpdated)
+        {
+            // 服务刚热替换并重新拉起：轮询桥接状态管道，进入 Running 即立刻放行（通常 ~250ms），
+            // 不再固定 Sleep(3500) 导致 Windows 先于 ntpodsd 自动连上耳机而错过 Apple PnP SDP。
+            WaitForBridgeRunningPipe(1500);
+        }
 
-        // ---- 单实例防重复（--restart 时跳过） ----------------------------
-        if (!isRestart)
+        // ---- 单实例防重复（--restart 或刚完成热替换时跳过） --------------
+        if (!isRestart && !bridgeUpdated && !appUpdated)
         {
             Process[] running = SafeGetWinUIProcesses();
             if (running.Length > 0)
@@ -177,32 +198,115 @@ internal static class Program
     }
 
     // =====================================================================
-    // 若 dist\bridge-staging\AirPodsBridge.Service.exe 存在，利用当前管理员权限
-    // 停止旧服务、替换 dist\bridge\ 并删除 staging 目录（后续 EnsureServiceRunning 会自动启动新服务）。
+    // 若 dist\app-staging 存在待替换文件（如 ntpodsd.exe / ntpods-winui.exe），
+    // 在旧前端与守护进程已结束之后覆盖到 dist\app\ 并清理 staging 目录。
     // =====================================================================
-    private static void ApplyStagedBridgeUpdateIfPresent(string baseDir)
+    private static bool HasStagedAppUpdate(string baseDir)
+    {
+        string stagingDir = Path.Combine(baseDir, "dist", "app-staging");
+        return Directory.Exists(stagingDir) && Directory.GetFiles(stagingDir).Length > 0;
+    }
+
+    private static bool ApplyStagedAppUpdateIfPresent(string baseDir)
+    {
+        string stagingDir = Path.Combine(baseDir, "dist", "app-staging");
+        if (!Directory.Exists(stagingDir))
+        {
+            return false;
+        }
+        string[] files = Directory.GetFiles(stagingDir);
+        if (files.Length == 0)
+        {
+            return false;
+        }
+        string appDir = Path.Combine(baseDir, "dist", "app");
+        try
+        {
+            Directory.CreateDirectory(appDir);
+            foreach (string src in files)
+            {
+                string dst = Path.Combine(appDir, Path.GetFileName(src));
+                // 给刚退出的旧进程最多 2 秒释放文件句柄。
+                for (int attempt = 0; ; attempt++)
+                {
+                    try
+                    {
+                        File.Copy(src, dst, overwrite: true);
+                        break;
+                    }
+                    catch (IOException) when (attempt < 10)
+                    {
+                        Thread.Sleep(200);
+                    }
+                }
+            }
+            Directory.Delete(stagingDir, recursive: true);
+            return true;
+        }
+        catch (Exception ex)
+        {
+            ShowMessage(
+                "自动更新 NTPods 客户端文件失败：\r\n" + ex.Message + "\r\n\r\n请先关闭 NTPods 后重试。",
+                "NTPods",
+                MB_OK | MB_ICONWARNING);
+            return false;
+        }
+    }
+
+    // =====================================================================
+    // 若 dist\bridge-staging\AirPodsBridge.Service.exe 存在，利用当前管理员权限
+    // 设置 KeepAdapterOnStop=1、停止旧服务、替换 dist\bridge\ 并删除 staging 目录
+    // （后续 EnsureServiceRunning 会自动启动新服务）。
+    // =====================================================================
+    private static bool HasStagedBridgeUpdate(string baseDir)
+    {
+        string stagedExe = Path.Combine(baseDir, "dist", "bridge-staging", "AirPodsBridge.Service.exe");
+        return File.Exists(stagedExe);
+    }
+
+    private static bool ApplyStagedBridgeUpdateIfPresent(string baseDir)
     {
         string stagingDir = Path.Combine(baseDir, "dist", "bridge-staging");
         string stagedExe = Path.Combine(stagingDir, "AirPodsBridge.Service.exe");
         if (!File.Exists(stagedExe))
         {
-            return;
+            return false;
         }
 
         string bridgeDir = Path.Combine(baseDir, "dist", "bridge");
+        bool keepSet = false;
         try
         {
-            // 1) 停止旧服务并等待其完全退出（最多 8 秒）。
-            var stopPsi = new ProcessStartInfo("sc.exe", "stop " + ServiceName)
+            // 0) 保留 WinUSB 绑定，避免停止服务时反复切回原生驱动并重启 USB 端口。
+            try
+            {
+                using RegistryKey? key = Registry.LocalMachine.CreateSubKey(@"SOFTWARE\AirPodsBridge\Service");
+                if (key is not null)
+                {
+                    key.SetValue("KeepAdapterOnStop", 1, RegistryValueKind.DWord);
+                    keepSet = true;
+                }
+            }
+            catch
+            {
+                // 非致命：即使写入失败仍可按常规停服替换。
+            }
+
+            // 1) 停止旧服务并等待其完全退出（最多 20 秒）。
+            var stopPsi = new ProcessStartInfo(
+                Path.Combine(Environment.SystemDirectory, "sc.exe"), "stop " + ServiceName)
             {
                 UseShellExecute = false,
                 CreateNoWindow = true,
             };
             using (Process? p = Process.Start(stopPsi))
             {
-                p?.WaitForExit(3000);
+                p?.WaitForExit(5000);
             }
-            WaitForServiceState(SERVICE_STOPPED, 8000);
+            if (!WaitForServiceState(SERVICE_STOPPED, 20000))
+            {
+                throw new TimeoutException("AirPodsBridgeService 未能在 20 秒内停止。");
+            }
             Thread.Sleep(300);
 
             // 2) 复制新文件覆盖到 dist\bridge\。
@@ -215,13 +319,29 @@ internal static class Program
 
             // 3) 清理 staging 目录。
             Directory.Delete(stagingDir, recursive: true);
+            return true;
         }
         catch (Exception ex)
         {
             ShowMessage(
-                "自动更新 AirPodsBridgeService 失败：\r\n" + ex.Message + "\r\n\r\n可稍后重试或以管理员运行 scripts\\install-service.ps1。",
+                "自动更新 AirPodsBridgeService 失败：\r\n" + ex.Message + "\r\n\r\n可稍后重试或以管理员运行 scripts\\apply-routing-update.ps1。",
                 "NTPods",
                 MB_OK | MB_ICONWARNING);
+            return false;
+        }
+        finally
+        {
+            if (keepSet)
+            {
+                try
+                {
+                    using RegistryKey? key = Registry.LocalMachine.OpenSubKey(@"SOFTWARE\AirPodsBridge\Service", writable: true);
+                    key?.SetValue("KeepAdapterOnStop", 0, RegistryValueKind.DWord);
+                }
+                catch
+                {
+                }
+            }
         }
     }
 
@@ -307,8 +427,8 @@ internal static class Program
                         return true;
 
                     case SERVICE_START_PENDING:
-                        // 正在启动：最多等 5 秒直到 RUNNING。
-                        WaitForRunning(service, 5000);
+                        // 正在启动：最多等 12 秒直到 RUNNING。
+                        WaitForRunning(service, 12000);
                         return true;
 
                     case SERVICE_STOPPED:
@@ -316,9 +436,9 @@ internal static class Program
                     case SERVICE_PAUSED:
                     case SERVICE_CONTINUE_PENDING:
                     case SERVICE_PAUSE_PENDING:
-                        // 以已有管理员权限启动，最多等 6 秒。
+                        // 以已有管理员权限启动，最多等 12 秒。
                         StartInstalledService();
-                        WaitForRunning(service, 6000);
+                        WaitForRunning(service, 12000);
                         return true;
 
                     default:
@@ -363,6 +483,41 @@ internal static class Program
             Thread.Sleep(150);
         }
         return false;
+    }
+
+    /// 等待 AirPodsBridgeService 的状态管道首次报告 Running（状态字节 1），最多等待 timeoutMs。
+    private static void WaitForBridgeRunningPipe(int timeoutMs)
+    {
+        var sw = Stopwatch.StartNew();
+        while (sw.ElapsedMilliseconds < timeoutMs)
+        {
+            int remaining = Math.Max(50, timeoutMs - (int)sw.ElapsedMilliseconds);
+            try
+            {
+                using var pipe = new NamedPipeClientStream(".", BridgeStatusPipeName, PipeDirection.InOut, PipeOptions.Asynchronous);
+                pipe.Connect(Math.Min(remaining, 300));
+                var buf = new byte[64];
+                while (sw.ElapsedMilliseconds < timeoutMs)
+                {
+                    int readRemaining = Math.Max(50, timeoutMs - (int)sw.ElapsedMilliseconds);
+                    using var cts = new CancellationTokenSource(readRemaining);
+                    int n = pipe.ReadAsync(buf, 0, buf.Length, cts.Token).GetAwaiter().GetResult();
+                    if (n <= 0)
+                    {
+                        break;
+                    }
+                    // Protocol.Status = 0x01, ServiceState.Running = 0x01
+                    if (n >= 2 && buf[0] == 0x01 && buf[1] == 0x01)
+                    {
+                        return;
+                    }
+                }
+            }
+            catch
+            {
+                Thread.Sleep(100);
+            }
+        }
     }
 
     // =====================================================================

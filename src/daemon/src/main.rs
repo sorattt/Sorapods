@@ -31,7 +31,7 @@ mod volume;
 mod wear_route;
 
 use std::ptr;
-use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -213,6 +213,11 @@ struct Ctx {
     /// A bounded automatic page. Manual connects retain the longer timeout.
     auto_attempt: Arc<Mutex<Option<AutoAttempt>>>,
     preconnect: Arc<Mutex<preconnect::Preconnect>>,
+    /// Monotonic generation for delayed case-exit preconnect timers (phone
+    /// head-start). Any cancellation or newer trigger bumps this.
+    preconnect_gen: Arc<AtomicU64>,
+    /// Active delayed case-exit preconnect generation (`0` when no timer is waiting).
+    preconnect_pending_gen: Arc<AtomicU64>,
     wear: Arc<AtomicU16>,
     // Acquire after state, never before it.
     case_meter: Arc<Mutex<case_battery::Meter>>,
@@ -231,6 +236,16 @@ struct Ctx {
     /// awake nearby (persisted to config.json; default `true`).
     playback_auto_switch: Arc<AtomicBool>,
     routing: Arc<Mutex<Option<smart_routing::Router>>>,
+    /// User's persisted/toggled opt-in for experimental two-host routing.
+    /// Kept separate from `routing.is_some()` so startup / bridge-restart SDP
+    /// registration can retry if the virtual Bluetooth radio is still coming up.
+    experimental_routing_wanted: Arc<AtomicBool>,
+    /// Monotonic generation for async SDP registration / republish retries.
+    routing_sdp_gen: Arc<AtomicU64>,
+    /// Desired bridge `0x2C SetPeerAudioHold` mode (0=off+release, 1=hold, 2=off without auto-start).
+    peer_audio_hold_target: Arc<AtomicU8>,
+    /// Last `0x2C SetPeerAudioHold` mode written to the bridge (`u8::MAX` until synced).
+    peer_audio_hold_sent: Arc<Mutex<u8>>,
     /// In-ear detection auto-pause/resume (persisted to config.json; default `true`).
     ear_detection_enabled: Arc<AtomicBool>,
     /// Low-latency A2DP mode — mask AAC via bridge AVDTP proxy to force SBC
@@ -263,6 +278,101 @@ impl Ctx {
         }
     }
 
+    fn cancel_delayed_preconnect(&self, rearm_exit: bool) -> bool {
+        self.preconnect_gen.fetch_add(1, Ordering::SeqCst);
+        let was_pending = self.preconnect_pending_gen.swap(0, Ordering::SeqCst) != 0;
+        if rearm_exit && was_pending {
+            self.preconnect.lock().unwrap().cancel_pending_exit();
+        }
+        was_pending
+    }
+
+    fn schedule_delayed_preconnect(&self, delay: Duration) {
+        if delay.is_zero() {
+            self.cancel_delayed_preconnect(false);
+            self.request_auto_connection(true);
+            return;
+        }
+        let my_gen = self.preconnect_gen.fetch_add(1, Ordering::SeqCst) + 1;
+        self.preconnect_pending_gen.store(my_gen, Ordering::SeqCst);
+        let ctx = self.clone();
+        thread::spawn(move || {
+            ensure_com_on_this_thread();
+            let deadline = Instant::now() + delay;
+            loop {
+                if ctx.preconnect_gen.load(Ordering::SeqCst) != my_gen {
+                    return;
+                }
+                let now = Instant::now();
+                if now >= deadline {
+                    break;
+                }
+                thread::sleep((deadline - now).min(Duration::from_millis(100)));
+            }
+            if ctx
+                .preconnect_pending_gen
+                .compare_exchange(my_gen, 0, Ordering::SeqCst, Ordering::SeqCst)
+                .is_err()
+            {
+                return;
+            }
+            let now = Instant::now();
+            let (connected, experimental, enabled, bridge_running) = {
+                let s = ctx.state.lock().unwrap();
+                (
+                    s.connected,
+                    s.experimental_routing,
+                    s.playback_auto_switch,
+                    s.bridge_state == "running",
+                )
+            };
+            let os_connected = mac_connected_if_valid(ctx.mac);
+            let connect_requested = ctx.connect_requested.load(Ordering::Acquire);
+            let user_disconnected = ctx.user_disconnected.load(Ordering::Acquire);
+            let awake_recent = ble_awake_recently(
+                *ctx.ble_awake.lock().unwrap(),
+                now,
+                Duration::from_secs(30),
+            );
+            let audible = volume::any_render_audible();
+            let mic = ctx.mic_on.load(Ordering::Relaxed);
+            if !bridge_running
+                && ctx.preconnect_gen.load(Ordering::SeqCst) == my_gen
+                && !connected
+                && !os_connected
+                && experimental
+                && enabled
+                && !connect_requested
+                && !user_disconnected
+                && !mic
+                && !audible
+                && awake_recent
+            {
+                ctx.preconnect.lock().unwrap().defer_at(now);
+                log("routing: delayed preconnect deferred (bridge went offline during phone head-start)");
+                return;
+            }
+            if !should_fire_delayed_preconnect(
+                my_gen,
+                ctx.preconnect_gen.load(Ordering::SeqCst),
+                connected,
+                os_connected,
+                experimental,
+                enabled,
+                bridge_running,
+                connect_requested,
+                user_disconnected,
+                mic,
+                audible,
+                awake_recent,
+            ) {
+                log("routing: skipped delayed preconnect (state changed during phone head-start)");
+                return;
+            }
+            ctx.request_auto_connection(true);
+        });
+    }
+
     // Serialize the BLE callback and the playback watcher. Only the winner
     // should ask Windows to bring up A2DP. The receiver consumes the intent.
     fn request_auto_connection(&self, passive: bool) {
@@ -287,6 +397,7 @@ impl Ctx {
         {
             return;
         }
+        self.cancel_delayed_preconnect(false);
         let started = Instant::now();
         *pending = Some(AutoAttempt::start(passive, started, retried));
         self.preconnect.lock().unwrap().clear_unavailable();
@@ -368,26 +479,156 @@ impl Ctx {
         // A delayed first page still has its retry. A recovery page after
         // timeout has already spent it, even if playback subsequently starts.
         let can_start = eligible && !self.connect_requested.load(Ordering::Acquire);
-        let (retry, first) = {
+        let (retry, first_at) = {
             let mut pre = self.preconnect.lock().unwrap();
             let retry = pre.recover_after_unavailable(nearby, can_start);
-            let first = pre.take_deferred(now, can_start && nearby && !retry);
-            (retry, first)
+            let first_at = pre.take_deferred_at(now, can_start && nearby && !retry);
+            (retry, first_at)
         };
-        if retry || first {
-            log(if retry { "routing: bridge restored, retrying unavailable preconnect once" }
-                else { "routing: bridge restored, starting deferred preconnect" });
-            self.start_auto_connection(true, retry);
+        if retry {
+            log("routing: bridge restored, retrying unavailable preconnect once");
+            self.start_auto_connection(true, true);
+        } else if let Some(at) = first_at {
+            let remaining = PRECONNECT_PHONE_HEAD_START
+                .saturating_sub(now.saturating_duration_since(at));
+            if remaining > Duration::ZERO {
+                log(&format!(
+                    "routing: bridge restored, yielding {}ms for phone before deferred preconnect",
+                    remaining.as_millis()
+                ));
+                self.schedule_delayed_preconnect(remaining);
+            } else {
+                log("routing: bridge restored, starting deferred preconnect");
+                self.start_auto_connection(true, false);
+            }
         }
     }
 
     fn sync_routing_control(&self) {
         if self.mac == 0 { return; }
+        let wanted = self.experimental_routing_wanted.load(Ordering::Acquire);
+        let active = self.state.lock().unwrap().experimental_routing;
+        if wanted && !active {
+            // SDP registration is still retrying while the virtual radio initializes;
+            // do not send `false` and wipe the bridge's persisted SharedRouting + bootstrap SDP.
+            log("bridge: deferring shared routing sync until daemon SDP is registered");
+            return;
+        }
         let bridge = self.bridge.lock().unwrap();
         if let Some(svc) = bridge.as_ref() {
-            let enabled = self.state.lock().unwrap().experimental_routing;
-            let sent = svc.set_shared_routing(self.mac, enabled);
-            log(&format!("bridge: shared routing control enabled={enabled} sent={sent}"));
+            let sent = svc.set_shared_routing(self.mac, active);
+            log(&format!("bridge: shared routing control enabled={active} sent={sent}"));
+        }
+    }
+
+    fn sync_peer_audio_hold(&self) {
+        if self.mac == 0 {
+            return;
+        }
+        let (connected, experimental, bridge_running) = {
+            let s = self.state.lock().unwrap();
+            (s.connected, s.experimental_routing, s.bridge_state == "running")
+        };
+        let pull = self.playback_auto_switch.load(Ordering::Relaxed);
+        let mic = self.mic_on.load(Ordering::Relaxed);
+        let (confirmed, hold) = if connected && experimental {
+            self.routing
+                .lock()
+                .unwrap()
+                .as_ref()
+                .map(|r| (r.session.confirmed(), r.session.should_hold_windows_start(pull, mic)))
+                .unwrap_or((false, false))
+        } else {
+            (false, false)
+        };
+        let target = compute_peer_audio_hold_mode(connected, experimental, confirmed, pull, mic, hold);
+        let prev = self.peer_audio_hold_target.swap(target, Ordering::SeqCst);
+        if !bridge_running {
+            return;
+        }
+        if prev == target && *self.peer_audio_hold_sent.lock().unwrap() == target {
+            return;
+        }
+        let ctx = self.clone();
+        thread::spawn(move || ctx.flush_peer_audio_hold());
+    }
+
+    fn flush_peer_audio_hold(&self) {
+        let mut sent = self.peer_audio_hold_sent.lock().unwrap();
+        loop {
+            let target = self.peer_audio_hold_target.load(Ordering::SeqCst);
+            if *sent == target {
+                return;
+            }
+            let ok = self
+                .bridge
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_some_and(|svc| svc.set_peer_audio_hold(self.mac, target));
+            if !ok {
+                return;
+            }
+            *sent = target;
+            log(&format!("bridge: peer audio hold mode={target}"));
+        }
+    }
+
+    /// Ensure the temporary Apple PnP SDP record is published on the current
+    /// local Bluetooth radio whenever `experimental_routing_wanted` is true.
+    /// Retries briefly while Windows finishes initializing a freshly attached
+    /// virtual Bluetooth adapter (e.g. after service restart or sleep/resume).
+    fn ensure_routing_sdp(&self, republish: bool, why: &str) {
+        if !self.experimental_routing_wanted.load(Ordering::Acquire) {
+            return;
+        }
+        if !republish && self.routing.lock().unwrap().is_some() {
+            return;
+        }
+        let gen = self.routing_sdp_gen.fetch_add(1, Ordering::SeqCst) + 1;
+        if republish {
+            // Drop stale SDP handle from the previous virtual radio instance
+            // outside the lock before registering on the newly attached radio.
+            let old = self.routing.lock().unwrap().take();
+            drop(old);
+            self.state.lock().unwrap().experimental_routing = false;
+        }
+        let mut last_err = None;
+        for attempt in 0..16 {
+            if !self.experimental_routing_wanted.load(Ordering::Acquire)
+                || self.routing_sdp_gen.load(Ordering::Acquire) != gen
+            {
+                return;
+            }
+            match smart_routing::Router::new() {
+                Ok(mut r) => {
+                    let mut slot = self.routing.lock().unwrap();
+                    if !self.experimental_routing_wanted.load(Ordering::Acquire)
+                        || self.routing_sdp_gen.load(Ordering::Acquire) != gen
+                    {
+                        return;
+                    }
+                    if self.state.lock().unwrap().connected {
+                        if let Some(drv) = self.driver_cell.lock().unwrap().clone() {
+                            r.open(&drv, false);
+                        }
+                    }
+                    *slot = Some(r);
+                    drop(slot);
+                    self.state.lock().unwrap().experimental_routing = true;
+                    log(&format!("routing: SDP enabled=true ({why}, attempt={})", attempt + 1));
+                    self.sync_routing_control();
+                    self.push_state();
+                    return;
+                }
+                Err(e) => {
+                    last_err = Some(e);
+                    thread::sleep(Duration::from_millis(250));
+                }
+            }
+        }
+        if let Some(e) = last_err {
+            log(&format!("routing: SDP publish failed after retries ({why}): {e}"));
         }
     }
 
@@ -781,10 +1022,11 @@ impl AutoAttempt {
         Some(Self { retried: true, ..Self::new(self.passive, now) })
     }
 
-    // Give the ongoing classic Bluetooth page the radio. Silent preconnection
-    // still needs the lid/exit updates for its one allowed retry.
+    // Give the ongoing classic Bluetooth page 100% of the 2.4 GHz radio (both
+    // active playback-switch and passive case-exit preconnect; in-case lid
+    // preconnect is retired so passive pages no longer need live BLE updates).
     fn needs_scan(self, now: Instant) -> bool {
-        self.passive || self.expired(now)
+        self.expired(now)
     }
 
     fn expired(self, now: Instant) -> bool {
@@ -981,9 +1223,49 @@ fn observe_preconnect(
     pre.observe_for_bridge(now, advert, eligible, waiting)
 }
 
+/// Give iPhone's iCloud auto-connect a short head-start on case-exit before
+/// Windows pages the AirPods silently. Paging on lid-open (`both_in_case=true`)
+/// or at 0 ms on case-exit lets PC grab Slot #1 ahead of iPhone, whereas
+/// waiting 1.2 s (+ Windows' ~0.8–1.1 s Classic page) lands PC's ACL safely
+/// after iPhone (~0.8–1.2 s) while still catching AirPods' initial high-duty
+/// Page Scan window.
+const PRECONNECT_PHONE_HEAD_START: Duration = Duration::from_millis(1200);
+
 fn may_preconnect(s: &Snapshot, advert: &le::ProximityData, silent: bool, pending: bool, manual: bool) -> bool {
     s.experimental_routing && s.playback_auto_switch && compatible_model(s, advert)
         && silent && !s.connected && !pending && !manual
+}
+
+/// Pure guard for the delayed case-exit preconnect timer. Only page after the
+/// phone head-start if no newer action superseded `my_gen`, the PC is still
+/// silent and disconnected, routing + bridge are ready, and the buds were
+/// recently seen awake.
+#[allow(clippy::too_many_arguments)]
+fn should_fire_delayed_preconnect(
+    my_gen: u64,
+    current_gen: u64,
+    connected: bool,
+    os_connected: bool,
+    experimental: bool,
+    playback_auto_switch: bool,
+    bridge_running: bool,
+    connect_requested: bool,
+    user_disconnected: bool,
+    mic: bool,
+    audible: bool,
+    awake_recent: bool,
+) -> bool {
+    my_gen == current_gen
+        && !connected
+        && !os_connected
+        && experimental
+        && playback_auto_switch
+        && bridge_running
+        && !connect_requested
+        && !user_disconnected
+        && !mic
+        && !audible
+        && awake_recent
 }
 
 /// True only when BOTH earbuds were confirmed in the case before disconnect —
@@ -1053,6 +1335,17 @@ fn ensure_com_on_this_thread() {
             ready.set(true);
         }
     });
+}
+
+/// Filter raw 0x2E host entries for the UI `MultipointCard`: keep this PC and
+/// any peer whose first flag byte is `0x02` (actively connected), hiding
+/// known-but-disconnected (`0x00`) or transient-attempt (`0x01`) slots so the
+/// UI accurately distinguishes single-host from true simultaneous dual-host.
+fn visible_multipoint_hosts(devs: &[(u64, [u8; 2])], local_radios: &[u64]) -> Vec<(u64, [u8; 2])> {
+    devs.iter()
+        .copied()
+        .filter(|(addr, flags)| flags[0] == 0x02 || local_radios.contains(addr))
+        .collect()
 }
 
 /// Turn one AAP 0x2E entry into something the UI can show, trying the sources in
@@ -1163,6 +1456,56 @@ fn disconnect_acl_via_bridge(ctx: &Ctx, why: &'static str) {
             .as_ref()
             .is_some_and(|svc| svc.disconnect_acl(mac));
         log(&format!("bridge: {why} HCI ACL disconnect sent = {ok}"));
+    });
+}
+
+/// Compute `0x2C SetPeerAudioHold` mode for the bridge:
+/// - `1`: peer currently owns dual-host routing (hold Windows' raw AVDTP START until AAP Claim).
+/// - `2`: PC owns dual-host routing (stop holding future Windows STARTs without auto-starting).
+/// - `0`: dual-host hold inactive (disconnected, single-host, auto-pull disabled, or mic active);
+///        stop holding and immediately release any held Windows A2DP stream.
+fn compute_peer_audio_hold_mode(
+    connected: bool,
+    experimental: bool,
+    confirmed: bool,
+    pull: bool,
+    mic: bool,
+    hold: bool,
+) -> u8 {
+    if !connected || !experimental || !confirmed || !pull || mic {
+        0
+    } else if hold {
+        1
+    } else {
+        2
+    }
+}
+
+/// Ask `AirPodsBridgeService` to wake a peer-suspended A2DP stream (`force_bounce = false`)
+/// or transparently bounce an active A2DP stream (`force_bounce = true`, `SUSPEND -> START`)
+/// off-thread so pipe I/O never stalls the 120 ms playback watcher or AAP reader.
+fn restart_a2dp_via_bridge(ctx: &Ctx, why: &'static str, force_bounce: bool) {
+    restart_a2dp_via_bridge_delayed(ctx, why, force_bounce, Duration::ZERO);
+}
+
+fn restart_a2dp_via_bridge_delayed(
+    ctx: &Ctx,
+    why: &'static str,
+    force_bounce: bool,
+    delay: Duration,
+) {
+    let bridge = ctx.bridge.clone();
+    let mac = ctx.mac;
+    thread::spawn(move || {
+        if !delay.is_zero() {
+            thread::sleep(delay);
+        }
+        let ok = bridge
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|svc| svc.restart_a2dp(mac, force_bounce));
+        log(&format!("bridge: {why} A2DP restart (bounce={force_bounce}) sent = {ok}"));
     });
 }
 
@@ -1560,6 +1903,12 @@ fn apply_command(ctx: &Ctx, cmd: Command) {
             ctx.state.lock().unwrap().stereo_lock = enabled;
             log(&format!("cmd: stereo-lock = {enabled}"));
             audio_request(ctx.mac, true, "stereo-lock");
+            // Re-sync bridge shared-routing gateway state once Windows applies the HFP registry change.
+            let ctx2 = ctx.clone();
+            thread::spawn(move || {
+                thread::sleep(Duration::from_millis(600));
+                ctx2.sync_routing_control();
+            });
             ctx.push_state();
             ctx.overlay(if enabled {
                 "Stereo lock on — Hands-Free disabled"
@@ -1569,13 +1918,18 @@ fn apply_command(ctx: &Ctx, cmd: Command) {
         }
         Command::SetPlaybackAutoSwitch { enabled } => {
             ctx.playback_auto_switch.store(enabled, Ordering::Relaxed);
-            if !enabled { ctx.preconnect.lock().unwrap().clear_unavailable(); }
+            if !enabled {
+                ctx.cancel_delayed_preconnect(false);
+                ctx.preconnect.lock().unwrap().clear_unavailable();
+            }
             save_playback_auto_switch(enabled);
             ctx.state.lock().unwrap().playback_auto_switch = enabled;
             log(&format!("cmd: playback-auto-switch = {enabled}"));
+            ctx.sync_peer_audio_hold();
             ctx.push_state();
         }
         Command::SetExperimentalRouting { enabled } => {
+            ctx.routing_sdp_gen.fetch_add(1, Ordering::SeqCst);
             let mut slot = ctx.routing.lock().unwrap();
             let result = match (enabled, slot.as_mut()) {
                 (true, None) => smart_routing::Router::new().map(|mut r| {
@@ -1593,15 +1947,20 @@ fn apply_command(ctx: &Ctx, cmd: Command) {
                 log(&format!("routing: SDP change failed: {e}"));
                 ctx.overlay("Bluetooth routing change failed. See daemon.log");
             } else {
+                ctx.experimental_routing_wanted.store(enabled, Ordering::SeqCst);
                 update_config_json(|obj| {
                     obj.insert("experimental_routing".into(), enabled.into());
                 });
                 ctx.state.lock().unwrap().experimental_routing = enabled;
-                if !enabled { ctx.preconnect.lock().unwrap().clear_unavailable(); }
+                if !enabled {
+                    ctx.cancel_delayed_preconnect(false);
+                    ctx.preconnect.lock().unwrap().clear_unavailable();
+                }
                 log(&format!("routing: SDP enabled={enabled}"));
             }
             drop(slot);
             ctx.sync_routing_control();
+            ctx.sync_peer_audio_hold();
             ctx.push_state();
         }
         Command::SetEarDetection { enabled } => {
@@ -1774,6 +2133,7 @@ fn apply_command(ctx: &Ctx, cmd: Command) {
         }
         Command::Connect => {
             ctx.cancel_codec_switch();
+            ctx.cancel_delayed_preconnect(false);
             ctx.auto_attempt.lock().unwrap().take();
             ctx.preconnect.lock().unwrap().clear_unavailable();
             // The user accepted the prompt — let the session start, and ask the OS
@@ -1811,6 +2171,7 @@ fn apply_command(ctx: &Ctx, cmd: Command) {
             }
             log("cmd: repair connection — forcing a clean reconnect");
             ctx.cancel_codec_switch();
+            ctx.cancel_delayed_preconnect(false);
             ctx.auto_attempt.lock().unwrap().take();
             ctx.preconnect.lock().unwrap().clear_unavailable();
             ctx.connect_requested.store(true, Ordering::Relaxed);
@@ -1823,6 +2184,7 @@ fn apply_command(ctx: &Ctx, cmd: Command) {
             // disconnect the audio (toggle the A2DP/HFP services off). Never
             // auto-reconnect on our own (a prompt is required).
             ctx.cancel_codec_switch();
+            ctx.cancel_delayed_preconnect(false);
             ctx.user_disconnected.store(true, Ordering::Release);
             ctx.auto_attempt.lock().unwrap().take();
             ctx.preconnect.lock().unwrap().clear_unavailable();
@@ -1833,6 +2195,7 @@ fn apply_command(ctx: &Ctx, cmd: Command) {
             ctx.hr_db.end_session();
             ctx.state.lock().unwrap().connected = false;
             *ctx.driver_cell.lock().unwrap() = None;
+            ctx.sync_peer_audio_hold();
             ctx.push_state();
             ctx.overlay("Disconnected");
             disconnect_acl_via_bridge(ctx, "user");
@@ -1997,7 +2360,9 @@ fn run_receiver(ctx: Ctx) {
             } else {
                 "routing: playback connection timed out, case exit detection available"
             });
-        } else if *fails >= 25 {
+        } else if (pending.is_none() && *fails >= 25)
+            || pending.is_some_and(|a| now.saturating_duration_since(a.started) >= Duration::from_secs(15))
+        {
             pending.take();
             *fails = 0;
             ctx.connect_requested.store(false, Ordering::Relaxed);
@@ -2038,7 +2403,9 @@ fn run_receiver(ctx: Ctx) {
         }
         let driver = match driver::Driver::open() {
             Ok(d) => {
-                log("run_receiver: driver opened");
+                if reach_fails == 0 || reach_fails % 15 == 0 {
+                    log("run_receiver: driver opened");
+                }
                 open_fails = 0;
                 d
             }
@@ -2067,14 +2434,24 @@ fn run_receiver(ctx: Ctx) {
         };
         *ctx.driver_cell.lock().unwrap() = Some(driver.clone());
         let connected = driver.connect(mac, aap::PSM_AACP).unwrap_or(false);
-        log(&format!("run_receiver: connect({mac:#x}) = {connected}"));
+        if connected || reach_fails == 0 || reach_fails % 15 == 0 {
+            log(&format!("run_receiver: connect({mac:#x}) = {connected}"));
+        }
         if !connected {
             ctx.state.lock().unwrap().connected = false;
             ctx.push_state();
             give_up(&ctx, &mut reach_fails);
-            // Stay responsive until the automatic page finishes or times out.
-            let quick = reach_fails < 16 || ctx.auto_attempt.lock().unwrap().is_some();
-            thread::sleep(Duration::from_millis(if quick { 250 } else { 1500 }));
+            // Poll fast (80 ms) while an automatic page is in flight so AAP opens
+            // right as ACL completes instead of wasting up to 250 ms.
+            let auto_in_flight = ctx.auto_attempt.lock().unwrap().is_some();
+            let delay_ms = if auto_in_flight {
+                80
+            } else if reach_fails < 16 {
+                250
+            } else {
+                1500
+            };
+            thread::sleep(Duration::from_millis(delay_ms));
             continue;
         }
         reach_fails = 0; // reached them — reset the give-up counter
@@ -2141,6 +2518,7 @@ fn run_receiver(ctx: Ctx) {
             st.link_stale = false; // fresh session — whatever was wedged is gone
         }
         pending_card = true;
+        ctx.sync_peer_audio_hold();
         ctx.push_state();
         log("run_receiver: handshake done, connected=true");
         // We are back after losing the buds to another device. The AAP session
@@ -2404,21 +2782,47 @@ fn run_receiver(ctx: Ctx) {
                         mic_stats = MicStats::default();
                     }
                     if matches!(data.get(4), Some(0x0e | 0x2e)) {
-                        let mut routing = ctx.routing.lock().unwrap();
-                        if let Some(router) = routing.as_mut() {
-                            let now = Instant::now();
-                            let list = if data[4] == 0x0e {
-                                router.session.source(data, now);
-                                router.session.priority(now, true)
-                            } else {
-                                router.session.hosts(data, &local_radios, now)
-                            };
-                            if let Some(packet) = list {
-                                smart_routing::send(&driver, &packet, "priority list");
+                        if data[4] == 0x2e && local_radios.is_empty() {
+                            local_radios = bt::local_radio_addresses();
+                        }
+                        let mut wake_a2dp_why: Option<&'static str> = None;
+                        {
+                            let mut routing = ctx.routing.lock().unwrap();
+                            if let Some(router) = routing.as_mut() {
+                                let now = Instant::now();
+                                let prev_remote = router.session.remote();
+                                let prev_local_handoff = router.session.local_handoff();
+                                let prev_local_plays_only = router.session.local_plays_only();
+                                let list = if data[4] == 0x0e {
+                                    router.session.source(data, now);
+                                    router.session.priority(now, true)
+                                } else {
+                                    router.session.hosts(data, &local_radios, now)
+                                };
+                                if let Some(packet) = list {
+                                    smart_routing::send(&driver, &packet, "priority list");
+                                }
+                                if data[4] == 0x2e
+                                    && router.session.should_wake_a2dp_on_hosts(
+                                        prev_local_handoff,
+                                        prev_local_plays_only,
+                                        now,
+                                    )
+                                {
+                                    wake_a2dp_why = Some("hosts-wake");
+                                } else if data[4] == 0x0e
+                                    && router.session.should_wake_a2dp_on_idle(prev_remote, now)
+                                {
+                                    wake_a2dp_why = Some("idle-after-claim");
+                                }
+                                if router.session.remote() {
+                                    we_paused = false;
+                                }
                             }
-                            if router.session.remote() {
-                                we_paused = false;
-                            }
+                        }
+                        ctx.sync_peer_audio_hold();
+                        if let Some(why) = wake_a2dp_why {
+                            restart_a2dp_via_bridge(&ctx, why, false);
                         }
                     }
                     // Multipoint: the AirPods' own list of connected hosts. This is
@@ -2428,14 +2832,20 @@ fn run_receiver(ctx: Ctx) {
                     // while every Windows-side indicator stays healthy.
                     if let Some(devs) = aap::parse_connected_devices(data) {
                         if devs != last_devices {
-                            let list: Vec<ipc::ConnectedDevice> = devs
+                            let all_described: Vec<ipc::ConnectedDevice> = devs
+                                .iter()
+                                .map(|(a, flags)| describe_device(*a, *flags, &local_radios))
+                                .collect();
+                            let visible_devs = visible_multipoint_hosts(&devs, &local_radios);
+                            let list: Vec<ipc::ConnectedDevice> = visible_devs
                                 .iter()
                                 .map(|(a, flags)| describe_device(*a, *flags, &local_radios))
                                 .collect();
                             log(&format!(
-                                "multipoint: {} device(s) on the AirPods: {}",
+                                "multipoint: {} device(s) on the AirPods ({} active): {}",
+                                all_described.len(),
                                 list.len(),
-                                list.iter()
+                                all_described.iter()
                                     .zip(devs.iter())
                                     .map(|(d, (_, f))| {
                                         format!(
@@ -2854,6 +3264,7 @@ fn run_receiver(ctx: Ctx) {
                             ctx.wear.load(Ordering::Acquire),
                         );
                         if returned_to_case {
+                            ctx.cancel_delayed_preconnect(false);
                             *ctx.preconnect.lock().unwrap() = preconnect::Preconnect::default();
                             *ctx.ble_awake.lock().unwrap() = Some((Instant::now(), false));
                         }
@@ -2880,6 +3291,7 @@ fn run_receiver(ctx: Ctx) {
                             s.heart_rate = None; // stale once the link is gone
                         }
                         *ctx.driver_cell.lock().unwrap() = None;
+                        ctx.sync_peer_audio_hold();
                         hr_decoder.reset(); // drop HR carry across the reconnect
                         last_anc = 0;
                         last_case_refresh = None;
@@ -3116,9 +3528,19 @@ fn main() {
     let stereo_lock = load_stereo_lock();
     bt::set_stereo_lock(stereo_lock);
     log(&format!("stereo-lock: {stereo_lock}"));
-    let (mac, dev_name) = match bt::find_airpods() {
-        Some((m, n)) => (m, n),
-        None => (0, "AirPods".to_string()),
+    let (mac, dev_name) = {
+        let mut found = bt::find_airpods();
+        for _ in 0..20 {
+            if found.is_some() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(250));
+            found = bt::find_airpods();
+        }
+        match found {
+            Some((m, n)) => (m, n),
+            None => (0, "AirPods".to_string()),
+        }
     };
     log(&format!("find_airpods: mac={mac:#x} name='{dev_name}'"));
 
@@ -3130,17 +3552,24 @@ fn main() {
     case_meter.restore(&mut battery);
     let allow_off = load_allow_off();
     let playback_auto_switch = load_playback_auto_switch();
-    let routing = config_path()
+    let experimental_routing_wanted = config_path()
         .and_then(|p| std::fs::read_to_string(p).ok())
         .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
-        .filter(|config| config["experimental_routing"] == true)
-        .and_then(|_| match smart_routing::Router::new() {
-            Ok(r) => Some(r),
+        .is_some_and(|config| config["experimental_routing"] == true);
+    let routing = if experimental_routing_wanted {
+        match smart_routing::Router::new() {
+            Ok(r) => {
+                log("routing: SDP enabled=true (startup)");
+                Some(r)
+            }
             Err(e) => {
-                log(&format!("routing: SDP unavailable at startup, using normal mode: {e}"));
+                log(&format!("routing: SDP unavailable at startup, will retry when radio is ready: {e}"));
                 None
             }
-        });
+        }
+    } else {
+        None
+    };
     let ear_detection_enabled = load_ear_detection();
     let low_latency_mode = load_low_latency();
     log(&format!("allow-off: {allow_off}"));
@@ -3185,6 +3614,8 @@ fn main() {
         ble_awake: Arc::new(Mutex::new(None)),
         auto_attempt: Arc::new(Mutex::new(None)),
         preconnect: Arc::new(Mutex::new(preconnect::Preconnect::default())),
+        preconnect_gen: Arc::new(AtomicU64::new(0)),
+        preconnect_pending_gen: Arc::new(AtomicU64::new(0)),
         wear: Arc::new(AtomicU16::new(output_route::UNKNOWN)),
         case_meter: Arc::new(Mutex::new(case_meter)),
         last_reclaim: Arc::new(Mutex::new(None)),
@@ -3193,6 +3624,10 @@ fn main() {
         stereo_lock: Arc::new(AtomicBool::new(stereo_lock)),
         playback_auto_switch: Arc::new(AtomicBool::new(playback_auto_switch)),
         routing: Arc::new(Mutex::new(routing)),
+        experimental_routing_wanted: Arc::new(AtomicBool::new(experimental_routing_wanted)),
+        routing_sdp_gen: Arc::new(AtomicU64::new(0)),
+        peer_audio_hold_target: Arc::new(AtomicU8::new(0)),
+        peer_audio_hold_sent: Arc::new(Mutex::new(u8::MAX)),
         ear_detection_enabled: Arc::new(AtomicBool::new(ear_detection_enabled)),
         low_latency_mode: Arc::new(AtomicBool::new(low_latency_mode)),
         low_latency_gen: Arc::new(AtomicU64::new(0)),
@@ -3206,6 +3641,8 @@ fn main() {
     {
         let slot = ctx.bridge.clone();
         let c = ctx.clone();
+        let saw_running = Arc::new(AtomicBool::new(false));
+        let was_down_after_running = Arc::new(AtomicBool::new(false));
         let svc = driver::BridgeService::start(move |state, detail| {
             {
                 let mut s = c.state.lock().unwrap();
@@ -3213,24 +3650,42 @@ fn main() {
                 s.bridge_detail = detail;
             }
             c.push_state();
-            // Sync low-latency mode to the bridge whenever it comes online so a
-            // service restart always picks up the user's persisted preference,
-            // and trigger at most one recovery preconnect if an earlier wake
-            // attempt failed before the BT audio endpoint was ready (Issue 01).
-            if state == 1 {
-                c.sync_routing_control();
-                let bridge = c.bridge.clone();
-                let c_rec = c.clone();
-                thread::spawn(move || {
-                    if let Some(svc) = bridge.lock().unwrap().as_ref() {
-                        let _ = svc.set_low_latency(c_rec.low_latency_mode.load(Ordering::Relaxed));
-                    }
-                    c_rec.on_bridge_running();
-                });
+            if state != 1 {
+                if saw_running.load(Ordering::Acquire) {
+                    was_down_after_running.store(true, Ordering::Release);
+                }
+                return;
             }
+            saw_running.store(true, Ordering::Release);
+            let republish_sdp = was_down_after_running.swap(false, Ordering::AcqRel);
+            // Sync routing SDP, shared-routing HFP control, and low-latency mode
+            // whenever the bridge comes online so a service restart or wake from
+            // sleep re-publishes Apple PnP SDP on the newly attached virtual radio
+            // and picks up persisted preferences (Issue 01).
+            let bridge = c.bridge.clone();
+            let c_rec = c.clone();
+            thread::spawn(move || {
+                if c_rec.experimental_routing_wanted.load(Ordering::Acquire) {
+                    c_rec.ensure_routing_sdp(
+                        republish_sdp,
+                        if republish_sdp { "bridge-restart" } else { "bridge-ready" },
+                    );
+                }
+                c_rec.sync_routing_control();
+                *c_rec.peer_audio_hold_sent.lock().unwrap() = u8::MAX;
+                c_rec.sync_peer_audio_hold();
+                if let Some(svc) = bridge.lock().unwrap().as_ref() {
+                    let _ = svc.set_low_latency(c_rec.low_latency_mode.load(Ordering::Relaxed));
+                }
+                c_rec.on_bridge_running();
+            });
         });
         *slot.lock().unwrap() = Some(svc);
         ctx.sync_routing_control();
+    }
+    if experimental_routing_wanted && ctx.routing.lock().unwrap().is_none() {
+        let c = ctx.clone();
+        thread::spawn(move || c.ensure_routing_sdp(false, "startup-retry"));
     }
 
     // Name the virtual mic after the connected device (elevated task, no UAC).
@@ -3333,6 +3788,9 @@ fn main() {
                     if reappeared && awake {
                         c.user_disconnected.store(false, Ordering::Relaxed);
                     }
+                    if advert.both_in_case && c.cancel_delayed_preconnect(true) {
+                        log("routing: cancelled pending preconnect (buds returned to case)");
+                    }
                     let connect_requested = c.connect_requested.load(Ordering::Relaxed);
                     let user_disconnected = c.user_disconnected.load(Ordering::Relaxed);
                     let (connected, experimental, enabled, request) = {
@@ -3347,9 +3805,14 @@ fn main() {
                     };
                     if request {
                         drop(p);
-                        log(&format!("routing: preconnect trigger lid_open={} both_in_case={} has_case={}",
-                            advert.lid_open, advert.both_in_case, advert.case.is_some()));
-                        c.request_auto_connection(true);
+                        log(&format!(
+                            "routing: preconnect trigger lid_open={} both_in_case={} has_case={} — yielding {}ms for phone",
+                            advert.lid_open,
+                            advert.both_in_case,
+                            advert.case.is_some(),
+                            PRECONNECT_PHONE_HEAD_START.as_millis(),
+                        ));
+                        c.schedule_delayed_preconnect(PRECONNECT_PHONE_HEAD_START);
                         return;
                     }
                     if !p.logged_silent && pc_silent && experimental && enabled {
@@ -3360,7 +3823,7 @@ fn main() {
                         let woke = awake && !prev_awake.is_some_and(|(_, a)| a);
                         if !p.logged_silent || woke {
                             log(if experimental && enabled {
-                                "ble: PC silent, waiting for lid or case exit"
+                                "ble: PC silent, waiting for case exit"
                             } else {
                                 "ble: PC silent, playback required for connection"
                             });
@@ -3495,12 +3958,16 @@ fn main() {
                         now,
                     };
                     let d = switch.tick(&input);
+                    let enabled = experimental && input.playback_auto_switch && !input.user_disconnected;
+                    let can_accept_output = enabled && audible && !mic && wear == output_route::OUT;
                     let (remote, accepted) = c.routing.lock().unwrap().as_mut()
                         .filter(|_| connected)
-                        .map(|r| (r.session.remote(), r.session.take_local_ack(now)))
+                        .map(|r| (
+                            r.session.remote(),
+                            can_accept_output && r.session.take_local_ack(now),
+                        ))
                         .unwrap_or_default();
-                    let enabled = experimental && input.playback_auto_switch && !input.user_disconnected;
-                    if accepted && enabled && audible && !mic && wear == output_route::OUT {
+                    if accepted {
                         output.local_claim_accepted(now);
                     }
                     output.tick(c.mac, connected, wear, enabled, audible, mic || remote, now);
@@ -3509,21 +3976,74 @@ fn main() {
                         // depends on it (in the case or continuous local sound).
                         let smtc = !cased && (!audible || remote) && c.routing_peer() && media::is_playing();
                         use smart_routing::Action;
-                        let action = c.routing.lock().unwrap().as_mut().map(|router| {
+                        let (action, claim_list, claim_was_remote, recover, recover_list, brief_wake, brief_list) = c.routing.lock().unwrap().as_mut().map(|router| {
                             if paused_player.as_ref().is_some_and(|(k, _)| !router.session.holds_player(*k)) {
                                 paused_player = None;
                             }
-                            if cased {
+                            let was_remote = router.session.remote();
+                            let action = if cased {
                                 router.session.in_case()
                             } else {
                                 router.session.tick(now, audible, smtc, mic, input.playback_auto_switch)
-                            }
-                        });
+                            };
+                            let claim_list = if action == Action::Claim {
+                                router.session.priority(now, true)
+                            } else {
+                                None
+                            };
+                            let recover = !cased
+                                && action == Action::Wait
+                                && router.session.take_stuck_claim_recovery(
+                                    now,
+                                    audible,
+                                    mic,
+                                    input.playback_auto_switch,
+                                );
+                            let recover_list = if recover {
+                                router.session.priority(now, false)
+                            } else {
+                                None
+                            };
+                            let brief_wake = !cased
+                                && action == Action::Wait
+                                && !recover
+                                && router.session.take_brief_remote_wake(
+                                    now,
+                                    audible,
+                                    mic,
+                                    input.playback_auto_switch,
+                                );
+                            let brief_list = if brief_wake {
+                                router.session.priority(now, true)
+                            } else {
+                                None
+                            };
+                            (Some(action), claim_list, was_remote, recover, recover_list, brief_wake, brief_list)
+                        }).unwrap_or((None, None, false, false, None, false, None));
                         match action {
                             Some(Action::Claim) => {
                                 paused_player = None;
                                 if let Some(drv) = c.driver_cell.lock().unwrap().clone() {
                                     smart_routing::send(&drv, &aap::control_command(6, 1), "PC playback claim");
+                                    if let Some(packet) = claim_list {
+                                        smart_routing::send(&drv, &packet, "priority list");
+                                    }
+                                }
+                                // Only wake a peer-suspended A2DP stream when the phone is
+                                // already Idle/not streaming; while Remote is still active, let
+                                // AAP Claim + 0x14 pause the phone first so idle-after-claim sends
+                                // one clean AVDTP START once AirPods releases the phone's stream.
+                                // When Idle, delay claim-wake by 60 ms so AAP Claim + 0x14 reach
+                                // AirPods first (and 0x2E hosts-wake fires immediately if faster).
+                                if claim_was_remote {
+                                    log("routing: deferring A2DP wake until phone releases stream (Remote -> Idle)");
+                                } else {
+                                    restart_a2dp_via_bridge_delayed(
+                                        &c,
+                                        "claim-wake",
+                                        false,
+                                        Duration::from_millis(60),
+                                    );
                                 }
                             }
                             Some(Action::Pause(key)) => {
@@ -3533,12 +4053,35 @@ fn main() {
                             Some(Action::Resume(key)) => {
                                 let resumed = paused_player.take().is_some_and(|(k, p)| k == key && p.resume());
                                 log(&format!("routing: resumed player={resumed}"));
+                                if resumed {
+                                    restart_a2dp_via_bridge(&c, "resume-wake", false);
+                                }
                             }
                             _ => {}
+                        }
+                        if recover {
+                            log("routing: PC claim stuck in Idle past 1.2s — restarting A2DP and retrying claim");
+                            if let Some(drv) = c.driver_cell.lock().unwrap().clone() {
+                                smart_routing::send(&drv, &aap::control_command(6, 1), "PC playback claim (recovery)");
+                                if let Some(packet) = recover_list {
+                                    smart_routing::send(&drv, &packet, "priority list");
+                                }
+                            }
+                            restart_a2dp_via_bridge(&c, "stuck-claim", true);
+                        } else if brief_wake {
+                            log("routing: brief phone interruption ended while PC audible — waking held A2DP");
+                            if let Some(drv) = c.driver_cell.lock().unwrap().clone() {
+                                smart_routing::send(&drv, &aap::control_command(6, 1), "PC playback claim (brief-remote)");
+                                if let Some(packet) = brief_list {
+                                    smart_routing::send(&drv, &packet, "priority list");
+                                }
+                            }
+                            restart_a2dp_via_bridge(&c, "brief-remote-wake", false);
                         }
                     } else {
                         paused_player = None;
                     }
+                    c.sync_peer_audio_hold();
                     // Rising-edge diagnostic: the PC just became audible while
                     // disconnected, yet no auto-switch fired. Log once per
                     // silence→audible edge so daemon.log shows why nothing happened
@@ -3717,12 +4260,13 @@ mod tests {
     }
 
     #[test]
-    fn play_page_pauses_scanning_but_lid_retry_keeps_exit_updates() {
+    fn automatic_page_pauses_ble_scanning_until_expired() {
         let t = std::time::Instant::now();
-        let page = super::AutoAttempt::new(false, t);
-        assert!(!page.needs_scan(t));
-        assert!(page.needs_scan(t + std::time::Duration::from_secs(6)));
-        assert!(super::AutoAttempt::new(true, t).needs_scan(t));
+        for passive in [false, true] {
+            let page = super::AutoAttempt::new(passive, t);
+            assert!(!page.needs_scan(t));
+            assert!(page.needs_scan(t + std::time::Duration::from_secs(6)));
+        }
     }
 
     #[test]
@@ -3759,14 +4303,16 @@ mod tests {
         data[..9].copy_from_slice(&[7, 25, 1, 0x0e, 0x20, 0x24, 0x99, 0x36, 0]);
         let in_case = super::le::parse_proximity(&data).unwrap();
         let mut detector = super::preconnect::Preconnect::default();
-        assert!(detector.observe(start, &in_case, true));
+        // Lid open while both buds are still in the case must NOT steal Slot #1 ahead of iPhone.
+        assert!(!detector.observe(start, &in_case, true));
         assert!(!detector.observe(start + TICK, &in_case, true));
         data[5] = 0x20;
         data[7] = 0x26; // Left bud out, right still charging.
         let out = super::le::parse_proximity(&data).unwrap();
-        assert!(!detector.observe(start + 2*TICK, &out, false));
-        assert!(!detector.observe(start + 3*TICK, &out, false));
-        assert!(detector.failed(start + Duration::from_millis(5500)));
+        // First real case-exit frame triggers preconnect once.
+        assert!(detector.observe(start + 2*TICK, &out, true));
+        assert!(!detector.observe(start + 3*TICK, &out, true));
+        assert!(!detector.failed(start + Duration::from_millis(5500)));
         assert!(!detector.failed(start + Duration::from_secs(11)));
         let mut switch = SwitchState::new();
         let ble = Some((start + 3*TICK, true));
@@ -3775,6 +4321,50 @@ mod tests {
         assert!(!switch.tick(&i).switch_to_pc);
         assert!(!switch.tick(&disc(start + Duration::from_secs(12), ble, true)).switch_to_pc);
         assert!(switch.tick(&disc(start + Duration::from_secs(12) + TICK, ble, true)).switch_to_pc);
+    }
+
+    #[test]
+    fn delayed_preconnect_guard_respects_cancellation_and_state() {
+        assert!(super::should_fire_delayed_preconnect(
+            5, 5, false, false, true, true, true, false, false, false, false, true
+        ));
+        // Superseded generation (cancelled by return-to-case / playback / manual action).
+        assert!(!super::should_fire_delayed_preconnect(
+            5, 6, false, false, true, true, true, false, false, false, false, true
+        ));
+        // Already connected (daemon or OS).
+        assert!(!super::should_fire_delayed_preconnect(
+            5, 5, true, false, true, true, true, false, false, false, false, true
+        ));
+        assert!(!super::should_fire_delayed_preconnect(
+            5, 5, false, true, true, true, true, false, false, false, false, true
+        ));
+        // Routing/auto-switch disabled or bridge not running.
+        assert!(!super::should_fire_delayed_preconnect(
+            5, 5, false, false, false, true, true, false, false, false, false, true
+        ));
+        assert!(!super::should_fire_delayed_preconnect(
+            5, 5, false, false, true, false, true, false, false, false, false, true
+        ));
+        assert!(!super::should_fire_delayed_preconnect(
+            5, 5, false, false, true, true, false, false, false, false, false, true
+        ));
+        // Connect already requested, user disconnected, PC audible/mic, or buds not awake.
+        assert!(!super::should_fire_delayed_preconnect(
+            5, 5, false, false, true, true, true, true, false, false, false, true
+        ));
+        assert!(!super::should_fire_delayed_preconnect(
+            5, 5, false, false, true, true, true, false, true, false, false, true
+        ));
+        assert!(!super::should_fire_delayed_preconnect(
+            5, 5, false, false, true, true, true, false, false, true, false, true
+        ));
+        assert!(!super::should_fire_delayed_preconnect(
+            5, 5, false, false, true, true, true, false, false, false, true, true
+        ));
+        assert!(!super::should_fire_delayed_preconnect(
+            5, 5, false, false, true, true, true, false, false, false, false, false
+        ));
     }
 
     /// Normal mode still needs local playback.
@@ -4070,5 +4660,44 @@ mod codec_switch_tests {
         }
         assert!(std::mem::take(&mut s.restoring));
         assert!(!s.restoring);
+    }
+
+    #[test]
+    fn visible_multipoint_hosts_filters_disconnected_and_pending_peers() {
+        let pc = 0x4c5f70863ac5u64;
+        let phone = 0x5cadba9550e7u64;
+        let radios = [pc];
+
+        // Single-host: phone is known/disconnected (00 01), only PC is connected (02 07).
+        let single = super::visible_multipoint_hosts(&[(phone, [0x00, 0x01]), (pc, [0x02, 0x07])], &radios);
+        assert_eq!(single, vec![(pc, [0x02, 0x07])]);
+
+        // Transient pending peer (01 01) before dual-host is confirmed (or evicted with 0x14).
+        let pending = super::visible_multipoint_hosts(&[(phone, [0x01, 0x01]), (pc, [0x02, 0x07])], &radios);
+        assert_eq!(pending, vec![(pc, [0x02, 0x07])]);
+
+        // True simultaneous dual-host (02 / 02): both PC and phone appear.
+        let dual = super::visible_multipoint_hosts(&[(phone, [0x02, 0x07]), (pc, [0x02, 0x01])], &radios);
+        assert_eq!(dual, vec![(phone, [0x02, 0x07]), (pc, [0x02, 0x01])]);
+
+        // Local radio stays visible even during local transition flags, and still works if local_radios is empty.
+        let local_trans = super::visible_multipoint_hosts(&[(pc, [0x01, 0x01]), (phone, [0x00, 0x01])], &radios);
+        assert_eq!(local_trans, vec![(pc, [0x01, 0x01])]);
+        let empty_radios = super::visible_multipoint_hosts(&[(phone, [0x00, 0x01]), (pc, [0x02, 0x07])], &[]);
+        assert_eq!(empty_radios, vec![(pc, [0x02, 0x07])]);
+    }
+
+    #[test]
+    fn peer_audio_hold_mode_maps_all_states() {
+        // Confirmed dual-host + pull enabled + mic off + peer owns audio -> 1 (hold Windows START).
+        assert_eq!(super::compute_peer_audio_hold_mode(true, true, true, true, false, true), 1);
+        // Confirmed dual-host + pull enabled + mic off + PC owns audio -> 2 (off without auto-start).
+        assert_eq!(super::compute_peer_audio_hold_mode(true, true, true, true, false, false), 2);
+        // Disconnected, routing off, single-host, pull off, or mic on -> 0 (off + release held stream).
+        assert_eq!(super::compute_peer_audio_hold_mode(false, true, true, true, false, true), 0);
+        assert_eq!(super::compute_peer_audio_hold_mode(true, false, true, true, false, true), 0);
+        assert_eq!(super::compute_peer_audio_hold_mode(true, true, false, true, false, true), 0);
+        assert_eq!(super::compute_peer_audio_hold_mode(true, true, true, false, false, true), 0);
+        assert_eq!(super::compute_peer_audio_hold_mode(true, true, true, true, true, true), 0);
     }
 }
