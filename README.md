@@ -389,3 +389,7 @@ Get-Content "$env:LOCALAPPDATA\NTPods\daemon.log" -Tail 150 -Wait | Select-Strin
 ### 2026-12-15 · Sorapods v0.1.0
 
 补充下载、安装、托盘使用及蓝牙恢复说明，整理 Windows x64 发布包。核对启动器、前端、守护进程和桥接服务文件，守护进程测试通过 146 项、忽略 2 项。未在全新系统上安装，未复测蓝牙硬件与双设备切换。
+
+### 2026-12-15 · Git 联合署名维护
+
+更新联合署名邮箱，使用 `.mailmap` 统一旧提交中的同名署名。已用 `git check-mailmap` 核对映射。未改动程序和发布包，未复测硬件。
