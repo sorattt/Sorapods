@@ -55,6 +55,7 @@ internal sealed class Engine
     public Engine()
     {
         _hci.HdVoiceOn = HdVoiceOn;
+        _hci.SetLowLatency(LowLatencyOn());
         // Not on the event pipe thread: a detach runs usbip.exe.
         _hci.AclChanged += address => ThreadPool.QueueUserWorkItem(_ => OnAclChanged(address));
         _status = new StatusPipeServer(this);
@@ -449,6 +450,26 @@ internal sealed class Engine
     }
 
     public void DisconnectAcl(ulong address) => _hci.DisconnectAcl(address);
+
+    public void SetSharedRouting(object client, ulong address) => _hci.SetSharedRouting(client, address);
+
+    /// <summary>Low-latency A2DP mode: mask AAC in AVDTP capability replies so Windows picks SBC.</summary>
+    public static bool LowLatencyOn()
+    {
+        using RegistryKey? key = Registry.LocalMachine.OpenSubKey(RadioDriver.StateKey);
+        return key?.GetValue("LowLatencyMode") is 1;
+    }
+
+    public void SetLowLatency(bool on)
+    {
+        if (LowLatencyOn() != on)
+        {
+            using RegistryKey key = Registry.LocalMachine.CreateSubKey(RadioDriver.StateKey);
+            key.SetValue("LowLatencyMode", on ? 1 : 0, RegistryValueKind.DWord);
+        }
+        Log.Info("a2dp", $"low-latency mode (force SBC) {(on ? "on" : "off")}");
+        _hci.SetLowLatency(on);
+    }
 
     // The attached pair has no AirPodsBridge mic (AirPods without the stereo mic stream): unplug it and forget the pair.
     private void ClearMic()

@@ -41,7 +41,8 @@ public sealed partial class TrayMenuView : UserControl
         var parts = new List<string>();
         if (Present(s.Battery.Left) is byte l) parts.Add($"L {l}%");
         if (Present(s.Battery.Right) is byte r) parts.Add($"R {r}%");
-        if (Present(s.Battery.Case) is byte c) parts.Add($"{Localize.Get("Tray_CaseShort")} {c}%");
+        if (s.Battery.CaseSource != "cached" && Present(s.Battery.Case) is byte c)
+            parts.Add($"{Localize.Get("Tray_CaseShort")} {(s.Battery.CaseSource == "ble" ? "≈" : "")}{c}%");
         BatteryText.Text = parts.Count > 0 ? string.Join("  ·  ", parts) : Localize.Get("Tray_NoBatteryData");
 
         AncLabel.Text = Localize.Get("Tray_NoiseControl");

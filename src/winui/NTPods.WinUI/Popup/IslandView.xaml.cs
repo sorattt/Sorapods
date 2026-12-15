@@ -40,7 +40,11 @@ public sealed partial class IslandView : UserControl
 
         SetBattery(LeftItem, LeftBar, LeftText, s.Battery.Left, s.Battery.LeftCharging);
         SetBattery(RightItem, RightBar, RightText, s.Battery.Right, s.Battery.RightCharging);
-        SetBattery(CaseItem, CaseBar, CaseText, s.Battery.Case, s.Battery.CaseCharging);
+        // Only the full BatteryCard has room for a last-seen timestamp.
+        SetBattery(CaseItem, CaseBar, CaseText,
+            s.Battery.CaseSource == "cached" ? null : s.Battery.Case, s.Battery.CaseCharging);
+        if (s.Battery.CaseSource == "ble" && s.Battery.Case is <= 100)
+            CaseText.Text = "≈" + CaseText.Text;
     }
 
     /// Message mode: show a title + body (e.g. an ANC change), hiding the render
@@ -56,7 +60,7 @@ public sealed partial class IslandView : UserControl
         // A noise-control change shows the mode's glyph — a vector FontIcon so it
         // follows the theme (the raster ANC art was fixed-colour and washed out on
         // one theme). Everything else shows the device render.
-        var glyph = ModeGlyph(body);
+        var glyph = ModeGlyph(MessageBody.Text);
         if (glyph is not null)
         {
             ModeIcon.Glyph = glyph;

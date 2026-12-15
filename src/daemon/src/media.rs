@@ -26,6 +26,35 @@ fn current_session() -> windows::core::Result<Session> {
     manager.GetCurrentSession()
 }
 
+/// Retain the exact SMTC session we paused. Never resume an unrelated player
+/// which became current during a phone call.
+pub struct Paused {
+    manager: SessionManager,
+    player: Session,
+}
+
+pub fn pause_for_handoff() -> Option<Paused> {
+    let manager = SessionManager::RequestAsync().ok()?.get().ok()?;
+    let player = manager.GetCurrentSession().ok()?;
+    if player.GetPlaybackInfo().ok()?.PlaybackStatus().ok()? != PlaybackStatus::Playing {
+        return None;
+    }
+    player.TryPauseAsync().ok()?.get().ok()?.then_some(Paused { manager, player })
+}
+
+impl Paused {
+    pub fn resume(self) -> bool {
+        (|| -> windows::core::Result<bool> {
+            if self.manager.GetCurrentSession()? != self.player
+                || self.player.GetPlaybackInfo()?.PlaybackStatus()? != PlaybackStatus::Paused
+            {
+                return Ok(false);
+            }
+            self.player.TryPlayAsync()?.get()
+        })().unwrap_or(false)
+    }
+}
+
 /// True if the system's current media session is actively playing. False when
 /// there is no session or the call fails.
 pub fn is_playing() -> bool {

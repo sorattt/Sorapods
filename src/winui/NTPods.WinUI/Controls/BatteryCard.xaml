@@ -12,7 +12,7 @@
     <Border Style="{StaticResource Card}">
         <StackPanel Spacing="12">
             <TextBlock Text="{Binding [BatteryTitle_Text], Source={StaticResource Loc}}" Style="{ThemeResource BodyStrongTextBlockStyle}" />
-            <Grid ColumnSpacing="16">
+            <Grid x:Name="BudsGrid" ColumnSpacing="16">
                 <Grid.ColumnDefinitions>
                     <ColumnDefinition Width="*" />
                     <ColumnDefinition Width="*" />
@@ -39,8 +39,26 @@
                     <TextBlock Text="{Binding [BatteryCaseLabel_Text], Source={StaticResource Loc}}" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
                     <ProgressBar x:Name="CaseBar" Maximum="100" Value="0" Foreground="{ThemeResource NTPodsAccentBrush}" />
                     <TextBlock x:Name="CaseText" Text="—" />
+                    <!-- Compact secondary note under the case percentage: how the
+                         reading was obtained (direct / estimated / last known +
+                         local time). Collapsed when there is no reading or no
+                         known source, so the gauges keep their original spacing. -->
+                    <TextBlock x:Name="CaseSourceText" Text=""
+                               Visibility="Collapsed"
+                               FontSize="11"
+                               TextWrapping="Wrap"
+                               MaxLines="2"
+                               Foreground="{ThemeResource TextFillColorTertiaryBrush}" />
                 </StackPanel>
             </Grid>
+            <!-- Single-unit over-ear readout (AirPods Max, Issue 08). Shown when only Headphone is reported. -->
+            <StackPanel x:Name="HeadphonePanel" Spacing="4" Visibility="Collapsed">
+                <Image x:Name="HeadphoneImg" Height="64" Stretch="Uniform"
+                       Visibility="Collapsed" Margin="0,0,0,2" />
+                <TextBlock Text="{Binding [BatteryHeadphoneLabel_Text], Source={StaticResource Loc}}" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                <ProgressBar x:Name="HeadphoneBar" Maximum="100" Value="0" Foreground="{ThemeResource NTPodsAccentBrush}" />
+                <TextBlock x:Name="HeadphoneText" Text="—" />
+            </StackPanel>
         </StackPanel>
     </Border>
 </UserControl>

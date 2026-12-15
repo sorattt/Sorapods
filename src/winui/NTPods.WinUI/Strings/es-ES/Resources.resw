@@ -77,6 +77,12 @@
   <data name="BatteryLeftLabel.Text" xml:space="preserve"><value>Izquierdo</value></data>
   <data name="BatteryRightLabel.Text" xml:space="preserve"><value>Derecho</value></data>
   <data name="BatteryCaseLabel.Text" xml:space="preserve"><value>Estuche</value></data>
+  <!-- Procedencia del nivel del estuche (BatteryCard, renderizado por código). -->
+  <data name="BatteryCaseSrc_Aap" xml:space="preserve"><value>Directo · {0}</value></data>
+  <data name="BatteryCaseSrc_AapNoTime" xml:space="preserve"><value>Directo</value></data>
+  <data name="BatteryCaseSrc_Ble" xml:space="preserve"><value>Estimado</value></data>
+  <data name="BatteryCaseSrc_Cached" xml:space="preserve"><value>Última lectura · {0}</value></data>
+  <data name="BatteryCaseSrc_CachedNoTime" xml:space="preserve"><value>Última lectura</value></data>
 
   <!-- ===== VolumeCard ===== -->
   <data name="VolumeTitle.Text" xml:space="preserve"><value>Volumen</value></data>
@@ -221,6 +227,10 @@
   <data name="Settings_DefaultUiChanged_Title" xml:space="preserve"><value>Interfaz predeterminada cambiada</value></data>
   <data name="Settings_DefaultUiChanged_Message" xml:space="preserve"><value>La app iced será la interfaz predeterminada la próxima vez que abras NTPods.</value></data>
 
+  <data name="SettingsPlaybackAutoSwitchToggle.Header" xml:space="preserve"><value>Conectar al reproducir audio en este PC</value></data>
+  <data name="SettingsPlaybackAutoSwitchHint.Text" xml:space="preserve"><value>Intenta devolver los AirPods a este PC cuando empieza música o vídeo; nunca los quita mientras está en silencio, y pausar no hace que el PC se desconecte.</value></data>
+  <data name="SettingsExperimentalRoutingToggle.Header" xml:space="preserve"><value>Cambio automático con el iPhone (experimental)</value></data>
+  <data name="SettingsExperimentalRoutingHint.Text" xml:space="preserve"><value>Anuncia temporalmente un identificador de Apple a dispositivos Bluetooth cercanos. Si están conectados, guarda los auriculares en el estuche y vuelve a sacarlos. Intenta mantener ambas conexiones: al reproducir música o vídeo en cualquiera de los dos dispositivos se intenta el cambio, y al pausar en el PC este no se desconecta por sí solo.</value></data>
   <!-- ===== MultipointCard ===== -->
   <data name="MultipointTitle.Text" xml:space="preserve"><value>Compartidos con</value></data>
   <data name="Multipoint_OnlyThisPc" xml:space="preserve"><value>Solo este PC está conectado</value></data>

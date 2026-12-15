@@ -127,7 +127,8 @@ public sealed class TrayController : IDisposable
             var parts = new List<string>();
             if (left is byte l) parts.Add($"L {l}%");
             if (right is byte r) parts.Add($"R {r}%");
-            if (@case is byte c) parts.Add($"{Localize.Get("Tray_CaseShort")} {c}%");
+            if (s.Battery.CaseSource != "cached" && @case is byte c)
+                parts.Add($"{Localize.Get("Tray_CaseShort")} {(s.Battery.CaseSource == "ble" ? "≈" : "")}{c}%");
             tip = parts.Count > 0 ? $"{name} — {string.Join("  ", parts)}" : $"{name} — {Localize.Get("Status_Connected")}";
             if (AncName(s.Anc) is string mode) tip += $"  ·  {mode}";
         }

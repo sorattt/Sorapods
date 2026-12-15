@@ -37,6 +37,8 @@ namespace AirPodsBridge.Service;
 ///     and Windows' Hands-Free off for the pair, the service runs Hands-Free itself instead of declining it.
 ///   app -> service: 0x28 + u64 address = send HCI_Disconnect (0x0406, reason 0x13) on the classic ACL handle for that
 ///     device so Windows and the AirPods truly drop the link (even when Intel SST ignores KSPROPERTY_ONESHOT_DISCONNECT).
+///   app -> service: 0x29 + u8 (1 on, 0 off) = low-latency A2DP mode (kept across restarts). With it on, the proxy masks
+///     AAC in AVDTP GET_(ALL_)CAPABILITIES replies so Windows negotiates low-latency SBC instead of buffered AAC.
 ///   (No online update channel: this bridge is pure local use and makes no network requests.)
 /// </summary>
 internal static class Protocol
@@ -63,6 +65,9 @@ internal static class Protocol
     public const byte Retry = 0x21;
     public const byte SetHdVoice = 0x27;
     public const byte DisconnectAcl = 0x28;
+    public const byte SetLowLatency = 0x29;
+    // 0x2A + u64 LE address + u8 enabled. Valid only for this status pipe's lifetime.
+    public const byte SetSharedRouting = 0x2A;
 
     public const int MaxAapPacket = 1691;
     public const int MaxPcm = 65536;

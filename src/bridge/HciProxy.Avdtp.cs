@@ -12,12 +12,29 @@ namespace AirPodsBridge.Service;
 internal sealed partial class HciProxy
 {
     private const ushort AvdtpPsm = 0x0019;
+    private const byte AvdtpGetCapabilities = 0x02;
+    private const byte AvdtpSetConfiguration = 0x03;
     private const byte AvdtpOpen = 0x06;
     private const byte AvdtpStart = 0x07;
     private const byte AvdtpClose = 0x08;
     private const byte AvdtpSuspend = 0x09;
-    private const byte AvdtpSetConfiguration = 0x03;
+    private const byte AvdtpGetAllCapabilities = 0x0C;
+    private const byte AvdtpCategoryMediaCodec = 0x07;
+    private const byte A2dpCodecSbc = 0x00;
+    private const byte A2dpCodecAac = 0x02;
+    private const byte A2dpCodecVendor = 0xFF;
     private static readonly TimeSpan AvdtpAnswerTimeout = TimeSpan.FromSeconds(1);
+
+    private bool _lowLatencyMode;
+
+    /// <summary>When true, masks AAC in AVDTP capability replies so Windows negotiates low-latency SBC.</summary>
+    public void SetLowLatency(bool on)
+    {
+        lock (_gate)
+        {
+            _lowLatencyMode = on;
+        }
+    }
 
     /// <summary>
     /// Windows' ACL OUT transfer: notes its AVDTP channels and stream state; true when it must not reach the radio (held
@@ -86,6 +103,11 @@ internal sealed partial class HciProxy
         if (signal is AvdtpSetConfiguration or AvdtpOpen or AvdtpStart or AvdtpSuspend && data.Length >= 3)
         {
             a.Seid = (byte)(data[2] >> 2);
+        }
+        if (signal == AvdtpSetConfiguration && data.Length >= 4)
+        {
+            string codec = DescribeCodecFromCapabilities(data[4..]);
+            Log.Info("a2dp", $"{link.Address:X12}: Windows AVDTP SET_CONFIGURATION SEID {a.Seid} codec={codec} (low-latency={_lowLatencyMode})");
         }
         switch (signal)
         {
@@ -197,6 +219,112 @@ internal sealed partial class HciProxy
     private static bool IsOwnAvdtpAnswer(Link link, ushort cid, ReadOnlySpan<byte> l2data) =>
         link.Avdtp is { OwnLabel: >= 0 } a && cid == a.SignalLocal && l2data.Length >= 2
         && l2data[0] >> 4 == a.OwnLabel && (l2data[0] & 0x03) is 0x02 or 0x03;
+
+    // Inbound AVDTP GET_(ALL_)CAPABILITIES Response Accept destined for Windows that must be inspected
+    // when low-latency mode is enabled so AAC endpoints can be masked before reaching Windows.
+    private bool IsLowLatencyAvdtpInspectLocked(Link link, ushort cid, ReadOnlySpan<byte> l2data) =>
+        _lowLatencyMode && link.Avdtp is { } a && cid == a.SignalLocal && l2data.Length >= 2
+        && (l2data[0] & 0x0F) == 0x02
+        && (l2data[1] & 0x3F) is AvdtpGetCapabilities or AvdtpGetAllCapabilities;
+
+    private void OnInboundAvdtpLocked(Link link, byte[] pdu)
+    {
+        ushort cid = BinaryPrimitives.ReadUInt16LittleEndian(pdu.AsSpan(2));
+        if (IsOwnAvdtpAnswer(link, cid, pdu.AsSpan(4)))
+        {
+            OnOwnAvdtpAnswerLocked(link, pdu.AsSpan(4));
+            return;
+        }
+        if (_lowLatencyMode && pdu.Length > 6 && MaskAacCapability(pdu.AsSpan(6)))
+        {
+            Log.Info("a2dp", $"{link.Address:X12}: low-latency mode masked AAC capability -> forcing SBC");
+        }
+        ForwardInboundPduToWindowsLocked(link, pdu);
+    }
+
+    // Rewrites an A2DP MPEG-2,4 AAC Media Codec capability TLV (category 0x07, codecType 0x02, LOSC >= 8)
+    // in place to an unsupported Non-A2DP vendor codec (codecType 0xFF, vendor 0, codec 0xFFFF) of the
+    // exact same length so Windows skips the AAC SEP cleanly and selects SBC without error retries.
+    internal static bool MaskAacCapability(Span<byte> caps)
+    {
+        bool masked = false;
+        int pos = 0;
+        while (pos + 2 <= caps.Length)
+        {
+            byte cat = caps[pos];
+            byte losc = caps[pos + 1];
+            int valStart = pos + 2;
+            int next = valStart + losc;
+            if (next > caps.Length)
+            {
+                break;
+            }
+            if (cat == AvdtpCategoryMediaCodec && losc >= 8
+                && (caps[valStart] >> 4) == 0x00 && caps[valStart + 1] == A2dpCodecAac)
+            {
+                caps[valStart + 1] = A2dpCodecVendor;
+                caps[valStart + 2] = 0x00;
+                caps[valStart + 3] = 0x00;
+                caps[valStart + 4] = 0x00;
+                caps[valStart + 5] = 0x00;
+                caps[valStart + 6] = 0xFF;
+                caps[valStart + 7] = 0xFF;
+                if (losc > 8)
+                {
+                    caps.Slice(valStart + 8, losc - 8).Clear();
+                }
+                masked = true;
+            }
+            pos = next;
+        }
+        return masked;
+    }
+
+    private static string DescribeCodecFromCapabilities(ReadOnlySpan<byte> caps)
+    {
+        int pos = 0;
+        while (pos + 2 <= caps.Length)
+        {
+            byte cat = caps[pos];
+            byte losc = caps[pos + 1];
+            int valStart = pos + 2;
+            int next = valStart + losc;
+            if (next > caps.Length)
+            {
+                break;
+            }
+            if (cat == AvdtpCategoryMediaCodec && losc >= 2)
+            {
+                return caps[valStart + 1] switch
+                {
+                    A2dpCodecSbc => "SBC",
+                    A2dpCodecAac => "AAC",
+                    A2dpCodecVendor => "Vendor(0xFF)",
+                    byte other => $"0x{other:X2}",
+                };
+            }
+            pos = next;
+        }
+        return "unknown";
+    }
+
+    private void ForwardInboundPduToWindowsLocked(Link link, byte[] pdu)
+    {
+        int maxPayload = Math.Max(48, _aclMaxLength);
+        int offset = 0;
+        while (offset < pdu.Length)
+        {
+            int chunk = Math.Min(maxPayload, pdu.Length - offset);
+            ushort pb = offset == 0 ? (ushort)(0b10 << 12) : (ushort)(0b01 << 12);
+            var frame = new byte[4 + chunk];
+            BinaryPrimitives.WriteUInt16LittleEndian(frame, (ushort)((link.Handle & 0x0FFF) | pb));
+            BinaryPrimitives.WriteUInt16LittleEndian(frame.AsSpan(2), (ushort)chunk);
+            pdu.AsSpan(offset, chunk).CopyTo(frame.AsSpan(4));
+            _aclOut.Add(frame);
+            _aclOut.End();
+            offset += chunk;
+        }
+    }
 
     private void OnOwnAvdtpAnswerLocked(Link link, ReadOnlySpan<byte> l2data)
     {

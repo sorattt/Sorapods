@@ -120,6 +120,21 @@ public partial class App : Application
         // instead of hitting "driver open FAILED" against a leaked handle.
         DaemonClient.ShutdownExistingDaemon();
 
+        // Direct launches skip the root launcher. Request start of the installed
+        // bridge only. An already-running service is left untouched.
+        try
+        {
+            using var start = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo
+            {
+                FileName = System.IO.Path.Combine(Environment.SystemDirectory, "sc.exe"),
+                Arguments = "start AirPodsBridgeService",
+                UseShellExecute = false,
+                CreateNoWindow = true,
+            });
+            start?.WaitForExit(1500);
+        }
+        catch (Exception ex) { LogCrash("Bridge start", ex); }
+
         // Begin talking to the daemon (background reader + writer loops).
         Daemon.Start();
 

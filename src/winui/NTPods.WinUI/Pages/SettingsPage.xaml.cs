@@ -137,8 +137,12 @@ public sealed partial class SettingsPage : UserControl
         {
             if (PlaybackAutoSwitchToggle.IsOn != s.PlaybackAutoSwitch)
                 PlaybackAutoSwitchToggle.IsOn = s.PlaybackAutoSwitch;
-            if (IdleReleaseToggle.IsOn != s.IdleReleaseEnabled)
-                IdleReleaseToggle.IsOn = s.IdleReleaseEnabled;
+            ExperimentalRoutingToggle.IsEnabled = s.ExperimentalRouting.HasValue;
+            ExperimentalRoutingToggle.IsOn = s.ExperimentalRouting ?? false;
+            if (EarDetectionToggle.IsOn != s.EarDetectionEnabled)
+                EarDetectionToggle.IsOn = s.EarDetectionEnabled;
+            if (LowLatencyToggle.IsOn != s.LowLatencyMode)
+                LowLatencyToggle.IsOn = s.LowLatencyMode;
         }
         finally { _applyingSwitching = false; }
     }
@@ -155,10 +159,22 @@ public sealed partial class SettingsPage : UserControl
         Client?.SetPlaybackAutoSwitch(PlaybackAutoSwitchToggle.IsOn);
     }
 
-    private void IdleReleaseToggle_Toggled(object sender, RoutedEventArgs e)
+    private void ExperimentalRoutingToggle_Toggled(object sender, RoutedEventArgs e)
     {
         if (_applyingSwitching) return;
-        Client?.SetIdleRelease(IdleReleaseToggle.IsOn);
+        Client?.SetExperimentalRouting(ExperimentalRoutingToggle.IsOn);
+    }
+
+    private void EarDetectionToggle_Toggled(object sender, RoutedEventArgs e)
+    {
+        if (_applyingSwitching) return;
+        Client?.SetEarDetection(EarDetectionToggle.IsOn);
+    }
+
+    private void LowLatencyToggle_Toggled(object sender, RoutedEventArgs e)
+    {
+        if (_applyingSwitching) return;
+        Client?.SetLowLatency(LowLatencyToggle.IsOn);
     }
 
     private void Theme_SelectionChanged(object sender, SelectionChangedEventArgs e)

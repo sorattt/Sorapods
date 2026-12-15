@@ -20,6 +20,8 @@ windows-sys = { version = "0.59", features = [
     "Win32_Security",
     "Win32_Security_Authorization",
     "Win32_Devices_Bluetooth",
+    "Win32_Networking_WinSock",
+    "Win32_System_Com",
 ] }
 # `windows` (COM/WinRT) for SMTC ear-detection auto-pause (media.rs), the BLE
 # proximity watcher (le.rs) and the WASAPI volume endpoint (volume.rs).

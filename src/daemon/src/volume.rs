@@ -8,7 +8,7 @@ use windows::core::Interface;
 use windows::Win32::Media::Audio::Endpoints::{IAudioEndpointVolume, IAudioMeterInformation};
 use windows::Win32::Media::Audio::{
     AudioSessionStateActive, DEVICE_STATE_ACTIVE, IAudioSessionControl2, IAudioSessionManager2,
-    IMMDeviceEnumerator, MMDeviceEnumerator, eConsole, eRender,
+    IMMDeviceEnumerator, ISimpleAudioVolume, MMDeviceEnumerator, eConsole, eRender,
 };
 use windows::Win32::System::Com::{
     CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
@@ -141,69 +141,117 @@ pub fn any_render_active() -> bool {
     }
 }
 
-/// True if an app is actively rendering **audible** audio on the default output.
-///
-/// This is the strict sibling of [`any_render_active`]: an `AudioSessionStateActive`
-/// session is not necessarily making sound. A muted Chrome tab, a paused-but-open
-/// Discord/WeChat window and idle games all sit in the Active state while emitting
-/// a flat `0.0` peak. Acting on those would make the daemon grab the AirPods from
-/// the phone for a silent window, so we require a real signal.
-///
-/// For every active, non-system session we read the peak meter
-/// (`IAudioMeterInformation::GetPeakValue`) and only report `true` once the peak
-/// clears a small threshold. Scans **every** active render endpoint (not just the
-/// default `eConsole`), so audio routed to Realtek / NVIDIA HDMI is not missed.
-/// Returns false on any COM failure — never claim the host owns the audio on a guess.
-pub fn any_render_audible() -> bool {
-    /// Anything above this counts as real sound; below is silence/noise floor.
-    const PEAK_THRESHOLD: f32 = 0.001;
+const PEAK_THRESHOLD: f32 = 0.001;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum RenderActivity {
+    #[default]
+    Silent,
+    Session,
+    Endpoint,
+}
+
+#[derive(Default)]
+struct DeviceSignal {
+    app: bool,
+    app_peak: f32,
+    system_sound: bool,
+}
+
+impl DeviceSignal {
+    fn session(&mut self, system: bool, muted: bool, peak: Option<f32>) {
+        if muted { return; }
+        if system {
+            // Veto the device-level fallback if the sound may be a system alert.
+            self.system_sound |= peak.is_none_or(|v| v > PEAK_THRESHOLD);
+        } else {
+            self.app = true;
+            self.app_peak = self.app_peak.max(peak.unwrap_or_default());
+        }
+    }
+
+    fn activity(&self, endpoint_peak: f32) -> RenderActivity {
+        if self.app_peak > PEAK_THRESHOLD {
+            RenderActivity::Session
+        } else if self.app && !self.system_sound && endpoint_peak > PEAK_THRESHOLD {
+            RenderActivity::Endpoint
+        } else {
+            RenderActivity::Silent
+        }
+    }
+}
+
+/// Some games render to an endpoint whose per-session meter stays at zero.
+/// Never combine one output's active sessions with another output's sound.
+pub fn render_activity() -> RenderActivity {
     unsafe {
         let Ok(enumerator) = CoCreateInstance::<_, IMMDeviceEnumerator>(
-            &MMDeviceEnumerator,
-            None,
-            CLSCTX_ALL,
-        ) else {
-            return false;
-        };
+            &MMDeviceEnumerator, None, CLSCTX_ALL,
+        ) else { return RenderActivity::Silent };
         let Ok(devices) = enumerator.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE) else {
-            return false;
+            return RenderActivity::Silent;
         };
-        let device_count = devices.GetCount().unwrap_or(0);
-        for di in 0..device_count {
-            let Ok(device) = devices.Item(di) else {
-                continue;
-            };
-            let Ok(manager) = device.Activate::<IAudioSessionManager2>(CLSCTX_ALL, None) else {
-                continue;
-            };
-            let Ok(sessions) = manager.GetSessionEnumerator() else {
-                continue;
-            };
-            let count = sessions.GetCount().unwrap_or(0);
-            for i in 0..count {
-                let Ok(session) = sessions.GetSession(i) else {
-                    continue;
-                };
-                if session.GetState() != Ok(AudioSessionStateActive) {
-                    continue;
-                }
-                // Skip the system-sounds session (tier 3), same as above.
-                if let Ok(s2) = session.cast::<IAudioSessionControl2>() {
-                    if s2.IsSystemSoundsSession() == windows::Win32::Foundation::S_OK {
-                        continue;
-                    }
-                }
-                // Only a non-zero peak proves the session is really audible.
-                if let Ok(meter) = session.cast::<IAudioMeterInformation>() {
-                    if let Ok(peak) = meter.GetPeakValue() {
-                        if peak > PEAK_THRESHOLD {
-                            return true;
-                        }
-                    }
-                }
+        for di in 0..devices.GetCount().unwrap_or(0) {
+            let Ok(device) = devices.Item(di) else { continue };
+            let Ok(manager) = device.Activate::<IAudioSessionManager2>(CLSCTX_ALL, None) else { continue };
+            let Ok(sessions) = manager.GetSessionEnumerator() else { continue };
+            let mut signal = DeviceSignal::default();
+            for i in 0..sessions.GetCount().unwrap_or(0) {
+                let Ok(session) = sessions.GetSession(i) else { continue };
+                if session.GetState() != Ok(AudioSessionStateActive) { continue; }
+                let Ok(s2) = session.cast::<IAudioSessionControl2>() else { continue };
+                let system = s2.IsSystemSoundsSession() == windows::Win32::Foundation::S_OK;
+                let muted = session.cast::<ISimpleAudioVolume>().is_ok_and(|v| {
+                    v.GetMute().is_ok_and(|m| m.as_bool()) || v.GetMasterVolume() == Ok(0.0)
+                });
+                let peak = session.cast::<IAudioMeterInformation>()
+                    .and_then(|meter| meter.GetPeakValue()).ok();
+                signal.session(system, muted, peak);
             }
+            if !signal.app { continue; }
+            if device.Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None).is_ok_and(|v| {
+                v.GetMute().is_ok_and(|m| m.as_bool()) || v.GetMasterVolumeLevelScalar() == Ok(0.0)
+            }) { continue; }
+            if signal.app_peak > PEAK_THRESHOLD { return RenderActivity::Session; }
+            let peak = device.Activate::<IAudioMeterInformation>(CLSCTX_ALL, None)
+                .and_then(|meter| meter.GetPeakValue()).unwrap_or_default();
+            let activity = signal.activity(peak);
+            if activity != RenderActivity::Silent { return activity; }
         }
-        false
+        RenderActivity::Silent
+    }
+}
+
+pub fn any_render_audible() -> bool {
+    render_activity() != RenderActivity::Silent
+}
+
+#[cfg(test)]
+mod signal_tests {
+    use super::*;
+
+    #[test]
+    fn game_zero_session_with_measured_device_signal_is_audible() {
+        let mut signal = DeviceSignal::default();
+        signal.session(false, false, Some(0.0));
+        for peak in [0.183232, 0.174333, 0.208528, 0.180552] {
+            assert_eq!(signal.activity(peak), RenderActivity::Endpoint);
+        }
+        assert_eq!(signal.activity(0.0), RenderActivity::Silent);
+    }
+
+    #[test]
+    fn no_fallback_for_muted_apps_system_chimes_or_another_endpoint() {
+        let mut signal = DeviceSignal::default();
+        signal.session(false, true, Some(0.7));
+        assert_eq!(signal.activity(0.7), RenderActivity::Silent);
+        signal.session(false, false, None);
+        assert_eq!(signal.activity(0.0), RenderActivity::Silent);
+        assert_eq!(DeviceSignal::default().activity(0.4), RenderActivity::Silent);
+        signal.session(true, false, Some(0.25));
+        assert_eq!(signal.activity(0.26), RenderActivity::Silent);
+        signal.session(false, false, Some(0.2));
+        assert_eq!(signal.activity(0.26), RenderActivity::Session);
     }
 }
 

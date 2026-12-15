@@ -77,6 +77,12 @@
   <data name="BatteryLeftLabel.Text" xml:space="preserve"><value>Gauche</value></data>
   <data name="BatteryRightLabel.Text" xml:space="preserve"><value>Droite</value></data>
   <data name="BatteryCaseLabel.Text" xml:space="preserve"><value>Boîtier</value></data>
+  <!-- Provenance du niveau du boîtier (BatteryCard, rendu par code). -->
+  <data name="BatteryCaseSrc_Aap" xml:space="preserve"><value>Direct · {0}</value></data>
+  <data name="BatteryCaseSrc_AapNoTime" xml:space="preserve"><value>Direct</value></data>
+  <data name="BatteryCaseSrc_Ble" xml:space="preserve"><value>Estimé</value></data>
+  <data name="BatteryCaseSrc_Cached" xml:space="preserve"><value>Dernier relevé · {0}</value></data>
+  <data name="BatteryCaseSrc_CachedNoTime" xml:space="preserve"><value>Dernier relevé</value></data>
 
   <!-- ===== VolumeCard ===== -->
   <data name="VolumeTitle.Text" xml:space="preserve"><value>Volume</value></data>
@@ -221,6 +227,10 @@
   <data name="Settings_DefaultUiChanged_Title" xml:space="preserve"><value>Interface par défaut modifiée</value></data>
   <data name="Settings_DefaultUiChanged_Message" xml:space="preserve"><value>L'app iced sera l'interface par défaut au prochain lancement de NTPods.</value></data>
 
+  <data name="SettingsPlaybackAutoSwitchToggle.Header" xml:space="preserve"><value>Connexion auto quand ce PC lit de l'audio</value></data>
+  <data name="SettingsPlaybackAutoSwitchHint.Text" xml:space="preserve"><value>Tente de ramener les AirPods sur ce PC dès qu'une musique ou une vidéo démarre ; ne les prend jamais en silence, et une pause ne déconnecte pas le PC.</value></data>
+  <data name="SettingsExperimentalRoutingToggle.Header" xml:space="preserve"><value>Bascule automatique avec l'iPhone (expérimental)</value></data>
+  <data name="SettingsExperimentalRoutingHint.Text" xml:space="preserve"><value>Diffuse temporairement un identifiant Apple aux appareils Bluetooth proches. Si les écouteurs sont connectés, remettez-les dans le boîtier puis sortez-les. Tente de maintenir les deux connexions : lire de la musique ou une vidéo sur l'un ou l'autre appareil déclenche une tentative de bascule, et une pause sur le PC ne le déconnecte pas.</value></data>
   <!-- ===== MultipointCard ===== -->
   <data name="MultipointTitle.Text" xml:space="preserve"><value>Partagés avec</value></data>
   <data name="Multipoint_OnlyThisPc" xml:space="preserve"><value>Seul ce PC est connecté</value></data>

@@ -21,12 +21,26 @@ pub const PIPE_CMDS: &str = r"\\.\pipe\NTPods-cmds";
 pub const PIPE_L2CAP_RX: &str = r"\\.\pipe\NTPods-l2cap-rx";
 pub const PIPE_L2CAP_TX: &str = r"\\.\pipe\NTPods-l2cap-tx";
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CaseSource {
+    #[default]
+    Unknown,
+    Aap,
+    Ble,
+    Cached,
+}
+
 /// Battery levels (percent), each optional — a packet may carry only some.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Battery {
     pub left: Option<u8>,
     pub right: Option<u8>,
     pub case: Option<u8>,
+    #[serde(default)]
+    pub case_source: CaseSource,
+    #[serde(default)]
+    pub case_updated_at: Option<u64>,
     pub headphone: Option<u8>,
     // Per-component charging flag (default false for backward-compatible parsing).
     #[serde(default)]
@@ -109,10 +123,19 @@ pub struct Snapshot {
     /// while the buds are awake nearby. Default `true`.
     #[serde(default = "default_true")]
     pub playback_auto_switch: bool,
-    /// Automatically send HCI ACL disconnect after 5 s of PC silence (15 s after
-    /// manual connect). Default `false` so pausing a video never drops the buds.
+    /// Experimental iPhone routing: try to keep both devices connected at once and
+    /// pause this PC's playback when the phone takes over. Default `false` (opt-in).
     #[serde(default)]
-    pub idle_release_enabled: bool,
+    pub experimental_routing: bool,
+    /// In-ear detection: pause Windows SMTC playback when an AirPod leaves the ear
+    /// and resume when both buds are back in-ear. Default `true`.
+    #[serde(default = "default_true")]
+    pub ear_detection_enabled: bool,
+    /// Low-latency A2DP mode (game mode): ask AirPodsBridge.Service to mask AAC in
+    /// AVDTP capability replies so Windows negotiates lower-latency SBC (~100-140 ms).
+    /// Default `false` (standard AAC).
+    #[serde(default)]
+    pub low_latency_mode: bool,
     /// AirPodsBridge.Service link state, one of `"running"`, `"starting"`,
     /// `"native_guard"`, `"unsupported"`, `"offline"`. Empty until the service
     /// listener hears from the bridge. (serde default: older snapshots.)
@@ -148,7 +171,9 @@ impl Default for Snapshot {
             // Runtime default matches the serde default: lock the stereo profile.
             stereo_lock: true,
             playback_auto_switch: true,
-            idle_release_enabled: false,
+            experimental_routing: false,
+            ear_detection_enabled: true,
+            low_latency_mode: false,
             bridge_state: String::new(),
             bridge_detail: String::new(),
         }
@@ -194,8 +219,13 @@ pub enum Command {
     SetStereoLock { enabled: bool },
     /// Enable/disable automatic switching to this PC when audible playback starts.
     SetPlaybackAutoSwitch { enabled: bool },
-    /// Enable/disable automatic HCI ACL release after 5 s of PC silence.
-    SetIdleRelease { enabled: bool },
+    /// Enable/disable the experimental iPhone routing opt-in (see
+    /// `Snapshot::experimental_routing`).
+    SetExperimentalRouting { enabled: bool },
+    /// Enable/disable in-ear detection auto-pause/resume.
+    SetEarDetection { enabled: bool },
+    /// Enable/disable low-latency A2DP mode (force SBC via bridge AVDTP proxy).
+    SetLowLatency { enabled: bool },
     /// Ask the AirPodsBridge.Service to re-establish its native/AAP link. Sends a
     /// single `0x21` byte on the `\\.\pipe\AirPodsBridge.Service` pipe.
     RetryBridge,

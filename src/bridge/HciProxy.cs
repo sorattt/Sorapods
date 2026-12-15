@@ -389,7 +389,8 @@ internal sealed partial class HciProxy
                     link.InboundOurs = (link.Aap is { } ch && cid == ch.LocalCid) || (link.Decline is { } decline && cid == decline.LocalCid)
                         || (cid == 0x0001 && SignalingIsOursLocked(link, head[8..]))
                         || (cid == 0x0001 && (link.Aap is not null || link.Decline is not null || link.Ids.Count > 0) && HasSeveralCommands(head))
-                        || IsOwnAvdtpAnswer(link, cid, head[8..]);
+                        || IsOwnAvdtpAnswer(link, cid, head[8..])
+                        || IsLowLatencyAvdtpInspectLocked(link, cid, head[8..]);
                     if (cid == 0x0001 && !link.InboundOurs)
                     {
                         NoteInboundSignalingLocked(link, head[8..]);
@@ -1385,7 +1386,7 @@ internal sealed partial class HciProxy
         }
         else if (link.Avdtp is { } avdtp && cid == avdtp.SignalLocal)
         {
-            OnOwnAvdtpAnswerLocked(link, pdu.AsSpan(4));
+            OnInboundAvdtpLocked(link, pdu);
         }
         else
         {
@@ -1587,10 +1588,10 @@ internal sealed partial class HciProxy
             Log.Info("hfp", $"{link.Address:X12}: Hands-Free is off in Windows, but no cached Hands-Free channel: not declined");
             return;
         }
-        bool hd = HdVoiceOn(link.Address);
-        link.Decline = new HandsFreeDecline(NextCidLocked(), channel) { Gateway = hd ? new HandsFreeAg() : null };
-        Log.Info("hfp", hd
-            ? $"{link.Address:X12}: HD voice: running Hands-Free on RFCOMM channel {channel} once encrypted"
+        bool keep = WantsGatewayLocked(link.Address);
+        link.Decline = new HandsFreeDecline(NextCidLocked(), channel) { Gateway = keep ? new HandsFreeAg() : null };
+        Log.Info("hfp", keep
+            ? $"{link.Address:X12}: running Hands-Free control on RFCOMM channel {channel} once encrypted"
             : $"{link.Address:X12}: Hands-Free is off in Windows: declining it on RFCOMM channel {channel} once encrypted");
     }
 

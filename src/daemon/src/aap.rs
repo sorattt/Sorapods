@@ -400,6 +400,8 @@ pub struct Battery {
     pub left: Option<u8>,
     pub right: Option<u8>,
     pub case: Option<u8>,
+    /// Distinguish an absent case from an update for the earbuds alone.
+    pub case_reported: bool,
     // Per-component charging flag (status byte 0x01 charging, 0x05 charging in case).
     pub headphone_charging: bool,
     pub left_charging: bool,
@@ -427,7 +429,7 @@ pub fn parse_battery(data: &[u8]) -> Option<Battery> {
         // report as unknown. (0x05 = charging in case, level valid.)
         let status = payload[base + 3];
         let raw = payload[base + 2];
-        let level = if status == 0x04 || raw == 0xFF {
+        let level = if status == 0x04 || raw > 100 {
             None
         } else {
             Some(raw)
@@ -448,8 +450,9 @@ pub fn parse_battery(data: &[u8]) -> Option<Battery> {
                 b.left_charging = charging;
             }
             0x08 => {
+                b.case_reported = true;
                 b.case = level;
-                b.case_charging = charging;
+                b.case_charging = charging && level.is_some();
             }
             _ => {}
         }
@@ -468,6 +471,9 @@ pub enum EarStatus {
     /// is *in motion* between resting states, never at rest. Callers should hold
     /// the previous state rather than act on it, to avoid false auto-pauses.
     Transitional,
+    /// Unrecognized status byte — never treat as a confirmed removal (`OutOfEar`);
+    /// hold the previous reliable verdict just like `Transitional` (Issue 05).
+    Unknown,
 }
 
 impl EarStatus {
@@ -478,15 +484,15 @@ impl EarStatus {
             0x02 => EarStatus::InCase,
             0x03 => EarStatus::Disconnected,
             0x04 => EarStatus::Transitional,
-            _ => EarStatus::OutOfEar, // anything unexpected
+            _ => EarStatus::Unknown,
         }
     }
     pub fn in_ear(self) -> bool {
         self == EarStatus::InEar
     }
-    /// True for the 0x04 in-motion value — callers should keep the prior state.
+    /// True for `Transitional` (0x04) or `Unknown` — callers should keep the prior state.
     pub fn is_transitional(self) -> bool {
-        self == EarStatus::Transitional
+        matches!(self, EarStatus::Transitional | EarStatus::Unknown)
     }
 }
 
@@ -602,6 +608,13 @@ mod tests {
         assert_eq!(b, EarStatus::OutOfEar);
         assert!(a.in_ear());
         assert!(!b.in_ear());
+        // Issue 05: unknown status bytes must decode as Unknown (inconclusive), not OutOfEar.
+        let unk = [0x04, 0x00, 0x04, 0x00, 0x06, 0x00, 0x05, 0xFF];
+        let (u1, u2) = parse_ear_detection(&unk).expect("unknown ear packet");
+        assert_eq!(u1, EarStatus::Unknown);
+        assert_eq!(u2, EarStatus::Unknown);
+        assert!(u1.is_transitional());
+        assert!(!u1.in_ear());
     }
 
     #[test]

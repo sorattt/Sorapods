@@ -114,14 +114,50 @@
                                    TextWrapping="Wrap" />
                     </StackPanel>
 
+                    <!-- Experimental: iPhone routing. Opt-in, off by default. -->
                     <StackPanel Spacing="4">
-                        <ToggleSwitch x:Name="IdleReleaseToggle"
+                        <ToggleSwitch x:Name="ExperimentalRoutingToggle"
+                                      IsEnabled="False"
                                       IsOn="False"
                                       OnContent="{Binding [Toggle_On], Source={StaticResource Loc}}"
                                       OffContent="{Binding [Toggle_Off], Source={StaticResource Loc}}"
-                                      Header="{Binding [SettingsIdleReleaseToggle_Header], Source={StaticResource Loc}}"
-                                      Toggled="IdleReleaseToggle_Toggled" />
-                        <TextBlock Text="{Binding [SettingsIdleReleaseHint_Text], Source={StaticResource Loc}}"
+                                      Header="{Binding [SettingsExperimentalRoutingToggle_Header], Source={StaticResource Loc}}"
+                                      Toggled="ExperimentalRoutingToggle_Toggled" />
+                        <TextBlock Text="{Binding [SettingsExperimentalRoutingHint_Text], Source={StaticResource Loc}}"
+                                   Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                                   Style="{ThemeResource CaptionTextBlockStyle}"
+                                   TextWrapping="Wrap" />
+                    </StackPanel>
+                </StackPanel>
+            </Border>
+
+            <!-- Audio & wearing experience (ear detection + low-latency SBC mode) -->
+            <Border Style="{StaticResource Card}">
+                <StackPanel Spacing="12">
+                    <TextBlock Text="{Binding [SettingsAudioExperience_Text], Source={StaticResource Loc}}"
+                               Style="{ThemeResource BodyStrongTextBlockStyle}" />
+
+                    <StackPanel Spacing="4">
+                        <ToggleSwitch x:Name="EarDetectionToggle"
+                                      IsOn="True"
+                                      OnContent="{Binding [Toggle_On], Source={StaticResource Loc}}"
+                                      OffContent="{Binding [Toggle_Off], Source={StaticResource Loc}}"
+                                      Header="{Binding [SettingsEarDetectionToggle_Header], Source={StaticResource Loc}}"
+                                      Toggled="EarDetectionToggle_Toggled" />
+                        <TextBlock Text="{Binding [SettingsEarDetectionHint_Text], Source={StaticResource Loc}}"
+                                   Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                                   Style="{ThemeResource CaptionTextBlockStyle}"
+                                   TextWrapping="Wrap" />
+                    </StackPanel>
+
+                    <StackPanel Spacing="4">
+                        <ToggleSwitch x:Name="LowLatencyToggle"
+                                      IsOn="False"
+                                      OnContent="{Binding [Toggle_On], Source={StaticResource Loc}}"
+                                      OffContent="{Binding [Toggle_Off], Source={StaticResource Loc}}"
+                                      Header="{Binding [SettingsLowLatencyToggle_Header], Source={StaticResource Loc}}"
+                                      Toggled="LowLatencyToggle_Toggled" />
+                        <TextBlock Text="{Binding [SettingsLowLatencyHint_Text], Source={StaticResource Loc}}"
                                    Foreground="{ThemeResource TextFillColorSecondaryBrush}"
                                    Style="{ThemeResource CaptionTextBlockStyle}"
                                    TextWrapping="Wrap" />

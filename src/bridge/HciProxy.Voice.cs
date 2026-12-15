@@ -82,6 +82,31 @@ internal sealed partial class HciProxy
     /// <summary>HD voice is on for the pair (set by the engine).</summary>
     public Func<ulong, bool> HdVoiceOn { get; set; } = static _ => false;
 
+    // While sharing, answer the earbuds' HFP signalling even under Stereo Lock.
+    // This keeps the service-level connection only. No SCO, mic or HD voice
+    // request is created here, and the setting is never written to the registry.
+    private readonly Dictionary<object, ulong> _routingClients = [];
+
+    private bool WantsGatewayLocked(ulong address) =>
+        _routingClients.ContainsValue(address) || HdVoiceOn(address);
+
+    public void SetSharedRouting(object client, ulong address)
+    {
+        lock (_gate)
+        {
+            ulong previous = _routingClients.GetValueOrDefault(client);
+            if (previous == address) return;
+            bool wasShared = address != 0 && _routingClients.ContainsValue(address);
+            _routingClients.Remove(client);
+            if (address != 0) _routingClients[client] = address;
+            if (previous != 0 && !_routingClients.ContainsValue(previous))
+                HdVoiceChanged(previous);
+            if (address != 0 && !wasShared)
+                HdVoiceChanged(address);
+            Log.Info("hfp", $"Shared routing control requested: {address != 0}");
+        }
+    }
+
     /// <summary>Our voice link came up (its info) or went down (null). Raised under the proxy lock; return at once.</summary>
     public event Action<VoiceLinkInfo?>? VoiceLinkChanged;
 
@@ -194,7 +219,7 @@ internal sealed partial class HciProxy
     private void DeclineEndedLocked(Link link, HandsFreeDecline decline)
     {
         link.Decline = null;
-        if (!HdVoiceOn(link.Address))
+        if (!WantsGatewayLocked(link.Address))
         {
             return;
         }
@@ -308,7 +333,7 @@ internal sealed partial class HciProxy
             return;
         }
         Log.Info("hfp", $"{link.Address:X12}: Windows' RFCOMM channel 0x{cid:X4} closing");
-        if (link.WindowsRfcomm.Count == 0 && HdVoiceOn(link.Address))
+        if (link.WindowsRfcomm.Count == 0 && WantsGatewayLocked(link.Address))
         {
             HoldGatewayLocked(link, GatewayRecheckDelay);
             _ = RecheckGatewayAsync(link.Address, GatewayRecheckDelay);
@@ -331,7 +356,7 @@ internal sealed partial class HciProxy
         {
             return;
         }
-        bool wanted = HdVoiceOn(address) && BluetoothRegistry.HandsFreeEnabled(_localAddress, address) == false;
+        bool wanted = WantsGatewayLocked(address) && BluetoothRegistry.HandsFreeEnabled(_localAddress, address) == false;
         if (!wanted && link.Decline is { Gateway: not null } running)
         {
             Log.Info("hfp", $"{address:X12}: HD voice off: ending our Hands-Free session");
@@ -362,7 +387,7 @@ internal sealed partial class HciProxy
         }
         var decline = new HandsFreeDecline(NextCidLocked(), channel) { Gateway = new HandsFreeAg() };
         link.Decline = decline;
-        Log.Info("hfp", $"{address:X12}: HD voice: running Hands-Free on RFCOMM channel {channel}");
+        Log.Info("hfp", $"{address:X12}: running Hands-Free control on RFCOMM channel {channel}");
         ConnectDeclineLocked(link, decline);
     }
 

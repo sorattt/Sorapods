@@ -76,6 +76,12 @@
   <data name="BatteryLeftLabel.Text" xml:space="preserve"><value>左耳</value></data>
   <data name="BatteryRightLabel.Text" xml:space="preserve"><value>右耳</value></data>
   <data name="BatteryCaseLabel.Text" xml:space="preserve"><value>充电盒</value></data>
+  <!-- 充电盒电量来源说明（BatteryCard，代码渲染）。 -->
+  <data name="BatteryCaseSrc_Aap" xml:space="preserve"><value>直报 · {0}</value></data>
+  <data name="BatteryCaseSrc_AapNoTime" xml:space="preserve"><value>直报</value></data>
+  <data name="BatteryCaseSrc_Ble" xml:space="preserve"><value>估算</value></data>
+  <data name="BatteryCaseSrc_Cached" xml:space="preserve"><value>上次读数 · {0}</value></data>
+  <data name="BatteryCaseSrc_CachedNoTime" xml:space="preserve"><value>上次读数</value></data>
 
   <!-- ===== VolumeCard ===== -->
   <data name="VolumeTitle.Text" xml:space="preserve"><value>音量</value></data>
@@ -257,7 +263,19 @@
   <data name="SettingsGlobalHotkeyHint.Text" xml:space="preserve"><value>在任意窗口按下 Ctrl+Alt+A 即可立刻拉回 AirPods 到电脑，或断开释放给手机。</value></data>
   <data name="SettingsGlobalHotkeyConflict.Text" xml:space="preserve"><value>Ctrl+Alt+A 已被其他程序占用，暂时无法注册。</value></data>
   <data name="SettingsPlaybackAutoSwitchToggle.Header" xml:space="preserve"><value>电脑播放声音时自动拉回耳机</value></data>
-  <data name="SettingsPlaybackAutoSwitchHint.Text" xml:space="preserve"><value>检测到电脑有真实音频输出且耳机在附近佩戴时，自动切换回电脑；电脑静音时绝不抢手机。</value></data>
-  <data name="SettingsIdleReleaseToggle.Header" xml:space="preserve"><value>电脑静音 5 秒后自动断开释放</value></data>
-  <data name="SettingsIdleReleaseHint.Text" xml:space="preserve"><value>默认关闭，避免暂停视频时误断；建议在 iPhone 上用快捷指令自动化快速切回手机。</value></data>
+  <data name="SettingsPlaybackAutoSwitchHint.Text" xml:space="preserve"><value>电脑开始播放音乐或视频且耳机在附近佩戴时，尝试切换回电脑；电脑静音时绝不抢手机，暂停后电脑也不会主动断开。</value></data>
+  <data name="SettingsExperimentalRoutingToggle.Header" xml:space="preserve"><value>与 iPhone 自动切换（实验性）</value></data>
+  <data name="SettingsExperimentalRoutingHint.Text" xml:space="preserve"><value>临时向附近蓝牙设备发布 Apple 设备信息。若已连接，请将耳机放回盒中再取出。尝试保持双连接：任一设备播放音乐或视频时尝试切换，电脑暂停后不会主动断开。</value></data>
+
+  <!-- ===== Audio & wearing experience ===== -->
+  <data name="SettingsAudioExperience.Text" xml:space="preserve"><value>音频与佩戴体验</value></data>
+  <data name="SettingsEarDetectionToggle.Header" xml:space="preserve"><value>入耳检测（摘下自动暂停、戴回自动继续）</value></data>
+  <data name="SettingsEarDetectionHint.Text" xml:space="preserve"><value>摘下任意一只耳机时自动暂停当前媒体播放，两只戴回后自动恢复（支持接入 Windows 媒体控制的浏览器与播放器）。</value></data>
+  <data name="SettingsLowLatencyToggle.Header" xml:space="preserve"><value>低延迟游戏模式（强制 SBC 编码）</value></data>
+  <data name="SettingsLowLatencyHint.Text" xml:space="preserve"><value>开启后通过桥接层屏蔽高缓冲 AAC、强制协商低延迟 SBC（延迟可降约 80–120 ms，音质略逊于 AAC）；切换时耳机将自动重连约 2 秒生效。</value></data>
+  <data name="Overlay_LowLatencyOn" xml:space="preserve"><value>已开启低延迟模式 (SBC)，正在重连…</value></data>
+  <data name="Overlay_LowLatencyOff" xml:space="preserve"><value>已恢复高音质模式 (AAC)，正在重连…</value></data>
+  <data name="Overlay_LowLatencyPendingOn" xml:space="preserve"><value>已保存低延迟模式 (SBC)，重连耳机后生效</value></data>
+  <data name="Overlay_LowLatencyPendingOff" xml:space="preserve"><value>已保存高音质模式 (AAC)，重连耳机后生效</value></data>
+  <data name="BatteryHeadphoneLabel.Text" xml:space="preserve"><value>头戴耳机</value></data>
 </root>

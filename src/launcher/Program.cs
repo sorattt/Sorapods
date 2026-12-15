@@ -15,7 +15,7 @@ namespace NTPods.Launcher;
 ///
 /// 职责：
 ///   1. 定位同目录下的 dist\app\ntpods-winui.exe（单文件发布时 AppContext.BaseDirectory 即 exe 所在目录）。
-///   2. 智能、只读地检查 AirPodsBridgeService 状态，仅当服务确实未运行时才触发一次 UAC 拉起。
+///   2. 以管理员权限检查 AirPodsBridgeService 状态，在服务未运行时请求启动。
 ///   3. 单实例防重复：WinUI 前端已在运行时唤起其主窗口（而不是再起第二个托盘图标）。
 ///   4. 支持 --tray / --minimized（静默常驻托盘）与 --restart（先温和结束旧实例再重启）。
 /// 仅使用 .NET 10 BCL + Win32 P/Invoke（advapi32.dll / user32.dll），零外部 NuGet 依赖。
@@ -155,21 +155,14 @@ internal static class Program
     {
         try
         {
-            // UseShellExecute = true launches the front-end through the shell —
-            // exactly the desktop context of an Explorer double-click and of
-            // start-app.ps1. The previous UseShellExecute = false ran the child in
-            // the launcher's own (non-interactive) context, which is not the same
-            // environment WinUI/Windows App SDK expects at startup.
-            //
-            // NOTE: ArgumentList is not supported with UseShellExecute = true, so we
-            // build the Arguments string ourselves with correct Windows quoting.
+            // The launcher is already elevated. Start the app directly in this
+            // interactive session without a second shell/elevation round trip.
             var psi = new ProcessStartInfo(exePath)
             {
                 WorkingDirectory = workingDir,
-                UseShellExecute = true,
-                Arguments = BuildArguments(forwardArgs),
+                UseShellExecute = false,
             };
-
+            foreach (var arg in forwardArgs) psi.ArgumentList.Add(arg);
             Process.Start(psi);
             return 0;
         }
@@ -181,63 +174,6 @@ internal static class Program
                 MB_OK | MB_ICONERROR);
             return 1;
         }
-    }
-
-    /// 把参数数组拼成一条 Windows 命令行字符串（UseShellExecute = true 时不能
-    /// 使用 ArgumentList）。使用 .NET 自身的转义规则：含空白或引号的参数加引号，
-    /// 并正确转义反斜杠与内嵌引号。
-    private static string BuildArguments(IEnumerable<string> args)
-    {
-        var sb = new StringBuilder();
-        foreach (string arg in args)
-        {
-            if (sb.Length > 0)
-            {
-                sb.Append(' ');
-            }
-            sb.Append(QuoteArgument(arg));
-        }
-        return sb.ToString();
-    }
-
-    private static string QuoteArgument(string arg)
-    {
-        // 无需引号：非空且不含空白 / 引号。
-        if (arg.Length > 0 && arg.IndexOfAny(new[] { ' ', '\t', '\n', '\v', '"' }) < 0)
-        {
-            return arg;
-        }
-
-        var sb = new StringBuilder();
-        sb.Append('"');
-        int backslashes = 0;
-        foreach (char c in arg)
-        {
-            if (c == '\\')
-            {
-                backslashes++;
-                continue;
-            }
-
-            if (c == '"')
-            {
-                // 引号前的反斜杠数量翻倍，再补一个转义引号的反斜杠。
-                sb.Append('\\', backslashes * 2 + 1);
-                sb.Append('"');
-                backslashes = 0;
-            }
-            else
-            {
-                sb.Append('\\', backslashes);
-                sb.Append(c);
-                backslashes = 0;
-            }
-        }
-
-        // 结尾的反斜杠翻倍，避免把闭合引号转义掉。
-        sb.Append('\\', backslashes * 2);
-        sb.Append('"');
-        return sb.ToString();
     }
 
     // =====================================================================
@@ -380,8 +316,8 @@ internal static class Program
                     case SERVICE_PAUSED:
                     case SERVICE_CONTINUE_PENDING:
                     case SERVICE_PAUSE_PENDING:
-                        // 需要拉起：触发一次 UAC，最多等 6 秒。
-                        StartServiceViaUac();
+                        // 以已有管理员权限启动，最多等 6 秒。
+                        StartInstalledService();
                         WaitForRunning(service, 6000);
                         return true;
 
@@ -400,28 +336,18 @@ internal static class Program
         }
     }
 
-    /// 通过 runas 触发一次 UAC 拉起服务；用户取消 UAC（Win32Exception）时静默忽略。
-    private static void StartServiceViaUac()
+    private static void StartInstalledService()
     {
         try
         {
-            var psi = new ProcessStartInfo("sc.exe", "start " + ServiceName)
+            using var p = Process.Start(new ProcessStartInfo(
+                Path.Combine(Environment.SystemDirectory, "sc.exe"), "start " + ServiceName)
             {
-                UseShellExecute = true,
-                Verb = "runas",
-                WindowStyle = ProcessWindowStyle.Hidden,
-            };
-            using Process? p = Process.Start(psi);
-            // 不阻塞等待：后续用 QueryServiceStatus 轮询最终状态。
+                UseShellExecute = false,
+                CreateNoWindow = true,
+            });
         }
-        catch (Win32Exception)
-        {
-            // 用户取消了 UAC —— 不阻塞启动，继续进入界面（横幅会提示状态）。
-        }
-        catch
-        {
-            // 其它异常同样不影响 UI 启动。
-        }
+        catch (Win32Exception) { /* The UI shows the bridge status. */ }
     }
 
     private static bool WaitForRunning(IntPtr service, int timeoutMs)

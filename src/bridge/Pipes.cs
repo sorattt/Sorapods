@@ -354,6 +354,14 @@ internal sealed class StatusPipeServer(Engine engine)
                     case Protocol.DisconnectAcl when n >= 9:
                         engine.DisconnectAcl(BinaryPrimitives.ReadUInt64LittleEndian(buffer.AsSpan(1)));
                         break;
+                    case Protocol.SetLowLatency when n >= 2:
+                        engine.SetLowLatency(buffer[1] != 0);
+                        break;
+                    case Protocol.SetSharedRouting when n == 10:
+                        ulong address = BinaryPrimitives.ReadUInt64LittleEndian(buffer.AsSpan(1));
+                        if (address is > 0 and <= 0xFFFFFFFFFFFF && buffer[9] <= 1)
+                            engine.SetSharedRouting(pipe, buffer[9] == 1 ? address : 0);
+                        break;
                 }
             }
         }
@@ -363,6 +371,7 @@ internal sealed class StatusPipeServer(Engine engine)
             {
                 _clients.Remove(pipe);
             }
+            engine.SetSharedRouting(pipe, 0);
         }
     }
 }

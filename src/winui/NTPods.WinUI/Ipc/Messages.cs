@@ -20,6 +20,15 @@ public sealed class Battery
     [JsonPropertyName("right_charging")] public bool RightCharging { get; set; }
     [JsonPropertyName("case_charging")] public bool CaseCharging { get; set; }
     [JsonPropertyName("headphone_charging")] public bool HeadphoneCharging { get; set; }
+
+    /// How the case level was obtained: "aap" (reported by the earbuds), "ble"
+    /// (estimated from a nearby advertisement), "cached" (last known reading) or
+    /// "unknown" (no data). Defaults to "unknown" so an older daemon without the
+    /// field renders no source note.
+    [JsonPropertyName("case_source")] public string CaseSource { get; set; } = "unknown";
+
+    /// Unix seconds of the last case reading; null when never read.
+    [JsonPropertyName("case_updated_at")] public long? CaseUpdatedAt { get; set; }
 }
 
 /// The daemon's authoritative state, pushed on connect and on every change.
@@ -68,8 +77,16 @@ public sealed class Snapshot
     /// Automatically pull the AirPods back to this PC when audible playback starts.
     [JsonPropertyName("playback_auto_switch")] public bool PlaybackAutoSwitch { get; set; } = true;
 
-    /// Automatically release the ACL after 5 s of PC silence (default false).
-    [JsonPropertyName("idle_release_enabled")] public bool IdleReleaseEnabled { get; set; }
+    /// Experimental iPhone routing: try to hold both devices connected at once and
+    /// pause this PC's playback when the phone takes over (default off). Nullable so
+    /// the UI can disable this option when connected to an older daemon.
+    [JsonPropertyName("experimental_routing")] public bool? ExperimentalRouting { get; set; }
+
+    /// In-ear detection auto-pause/resume (default true).
+    [JsonPropertyName("ear_detection_enabled")] public bool EarDetectionEnabled { get; set; } = true;
+
+    /// Low-latency A2DP mode (force SBC via bridge AVDTP proxy, default false).
+    [JsonPropertyName("low_latency_mode")] public bool LowLatencyMode { get; set; }
 
     /// AirPodsBridge.Service link state, one of "running", "starting",
     /// "native_guard", "unsupported", "offline". Empty until the daemon hears
@@ -202,9 +219,22 @@ public sealed class SetPlaybackAutoSwitchCmd
     [JsonPropertyName("enabled")] public bool Enabled { get; init; }
 }
 
-public sealed class SetIdleReleaseCmd
+/// Enable/disable the experimental iPhone routing opt-in (Snapshot.ExperimentalRouting).
+public sealed class SetExperimentalRoutingCmd
 {
-    [JsonPropertyName("cmd")] public string Cmd => "set_idle_release";
+    [JsonPropertyName("cmd")] public string Cmd => "set_experimental_routing";
+    [JsonPropertyName("enabled")] public bool Enabled { get; init; }
+}
+
+public sealed class SetEarDetectionCmd
+{
+    [JsonPropertyName("cmd")] public string Cmd => "set_ear_detection";
+    [JsonPropertyName("enabled")] public bool Enabled { get; init; }
+}
+
+public sealed class SetLowLatencyCmd
+{
+    [JsonPropertyName("cmd")] public string Cmd => "set_low_latency";
     [JsonPropertyName("enabled")] public bool Enabled { get; init; }
 }
 

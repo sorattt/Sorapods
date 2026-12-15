@@ -10,6 +10,7 @@ deps/*.exe
 deps/*.msi
 refs/ntpods/
 refs/wpods/
+deps/earport/
 
 # Logs, IDE & temporary files
 *.log

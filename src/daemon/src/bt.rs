@@ -321,7 +321,7 @@ pub fn ks_oneshot_audio(mac: u64, reconnect: bool, handsfree_only: bool) -> Resu
 
 /// Look up the ContainerId GUID shared by the device's audio endpoints, via the
 /// present `BTHENUM\DEV_<MAC>\` devnode in cfgmgr32.
-fn find_container_id(mac: u64) -> Option<WinGuid> {
+pub(crate) fn find_container_id(mac: u64) -> Option<WinGuid> {
     let prefix: Vec<u16> = format!("BTHENUM\\DEV_{mac:012X}\\").encode_utf16().collect();
     let filter: Vec<u16> = "BTHENUM".encode_utf16().chain(std::iter::once(0)).collect();
     let flags = CM_GETIDLIST_FILTER_ENUMERATOR | CM_GETIDLIST_FILTER_PRESENT;
@@ -427,6 +427,19 @@ fn is_bt_a2dp_filter(filter_lower: &str) -> bool {
             && (filter_lower.contains("linktype_03") || filter_lower.contains("intcbt")))
 }
 
+/// Compare the Core Audio endpoint with the paired Bluetooth device,
+/// including the Intel SST offload endpoint, without relying on names.
+pub(crate) fn endpoint_container(endpoint: &windows::Win32::Media::Audio::IMMDevice) -> Option<WinGuid> {
+    unsafe {
+        let store = endpoint.OpenPropertyStore(STGM_READ).ok()?;
+        let pv = store.GetValue(&PKEY_DEVICE_CONTAINERID).ok()?;
+        let value = &pv.as_raw().Anonymous.Anonymous;
+        if value.vt != VT_CLSID { return None; }
+        let g = value.Anonymous.puuid.as_ref()?;
+        Some(WinGuid::from_values(g.data1, g.data2, g.data3, g.data4))
+    }
+}
+
 /// KS filter IDs (BTHENUM = A2DP, BTHHFENUM = Hands-Free) attached to the device's
 /// audio endpoints. Under Stereo-Lock the HFP filters are excluded unless
 /// `handsfree_only`, so we never pull the buds onto the mono telephone profile.
@@ -457,29 +470,7 @@ fn find_bt_audio_filters(
         let Ok(endpoint) = (unsafe { collection.Item(i) }) else {
             continue;
         };
-        let Ok(store) = (unsafe { endpoint.OpenPropertyStore(STGM_READ) }) else {
-            continue;
-        };
-        let Ok(pv) = (unsafe { store.GetValue(&PKEY_DEVICE_CONTAINERID) }) else {
-            continue;
-        };
-        let same = unsafe {
-            let raw = pv.as_raw();
-            if raw.Anonymous.Anonymous.vt != VT_CLSID {
-                false
-            } else {
-                let p = raw.Anonymous.Anonymous.Anonymous.puuid;
-                if p.is_null() {
-                    false
-                } else {
-                    // The PROPVARIANT's GUID is windows-core's raw imp GUID type;
-                    // rebuild a windows::core::GUID to compare with the container.
-                    let g = *p;
-                    WinGuid::from_values(g.data1, g.data2, g.data3, g.data4) == container
-                }
-            }
-        };
-        if !same {
+        if endpoint_container(&endpoint) != Some(container) {
             continue;
         }
         container_matched = true;
@@ -642,12 +633,27 @@ static AUDIO_INTENT: AtomicU64 = AtomicU64::new(0);
 /// while it waited for the gate (nothing was sent), else `Some(ok)` from
 /// `set_audio_connected`. Blocks — call it off the session thread.
 pub fn request_audio(mac: u64, connect: bool) -> Option<bool> {
+    queue_audio(mac, connect)()
+}
+
+// Assign the sequence number on the caller, before thread scheduling can
+// reverse the order of a codec reconnect and a subsequent user disconnect.
+pub fn queue_audio(mac: u64, connect: bool) -> impl FnOnce() -> Option<bool> {
     let mine = AUDIO_INTENT.fetch_add(1, Ordering::SeqCst) + 1;
-    let _gate = AUDIO_GATE.lock().unwrap_or_else(|e| e.into_inner());
-    if AUDIO_INTENT.load(Ordering::SeqCst) != mine {
-        return None; // someone newer queued behind us while we waited — they win
+    move || {
+        let _gate = AUDIO_GATE.lock().unwrap_or_else(|e| e.into_inner());
+        if AUDIO_INTENT.load(Ordering::SeqCst) != mine {
+            return None;
+        }
+        Some(set_audio_connected(mac, connect))
     }
-    Some(set_audio_connected(mac, connect))
+}
+
+#[test]
+fn issue06_newer_disconnect_supersedes_unscheduled_reconnect() {
+    let stale = queue_audio(0, true);
+    let _newer = queue_audio(0, false);
+    assert_eq!(stale(), None); // neither request reaches Windows
 }
 
 /// True if Windows currently holds a **classic link** to this device.

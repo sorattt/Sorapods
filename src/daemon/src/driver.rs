@@ -614,6 +614,18 @@ impl BridgeService {
         self.write_msg(&msg)
     }
 
+    /// Enable/disable low-latency A2DP mode (`0x29 + u8`) in `AirPodsBridgeService`.
+    /// When enabled, the bridge masks AAC in AVDTP capability replies so Windows
+    /// negotiates lower-latency SBC instead of buffered AAC.
+    pub fn set_low_latency(&self, enabled: bool) -> bool {
+        let msg = encode_set_low_latency(enabled);
+        self.write_msg(&msg)
+    }
+
+    pub fn set_shared_routing(&self, mac: u64, enabled: bool) -> bool {
+        self.write_msg(&encode_shared_routing(mac, enabled))
+    }
+
     fn write_msg(&self, msg: &[u8]) -> bool {
         let handle = self.handle.lock().unwrap().clone();
         let Some(h) = handle else {
@@ -646,6 +658,27 @@ pub(crate) fn encode_disconnect_acl(mac: u64) -> [u8; 9] {
     msg[0] = 0x28;
     msg[1..9].copy_from_slice(&mac.to_le_bytes());
     msg
+}
+
+/// Wire encoding of `Protocol.SetLowLatency` (`0x29 + u8`) on `AirPodsBridge.Service`.
+pub(crate) fn encode_set_low_latency(enabled: bool) -> [u8; 2] {
+    [0x29, if enabled { 1 } else { 0 }]
+}
+
+fn encode_shared_routing(mac: u64, enabled: bool) -> [u8; 10] {
+    let mut out = [0; 10];
+    out[0] = 0x2a;
+    out[1..9].copy_from_slice(&mac.to_le_bytes());
+    out[9] = enabled as u8;
+    out
+}
+
+#[test]
+fn routing_control_scoped_to_device() {
+    for enabled in [true, false] {
+        assert_eq!(encode_shared_routing(0x010203040506, enabled),
+            [0x2a,6,5,4,3,2,1,0,0,enabled as u8]);
+    }
 }
 
 fn service_supervisor(shared: Arc<Mutex<Option<Arc<OwnedPipe>>>>, on_state: impl Fn(u8, String) + Send + 'static) {
@@ -789,5 +822,11 @@ mod tests {
         let msg = encode_disconnect_acl(mac);
         assert_eq!(msg[0], 0x28);
         assert_eq!(&msg[1..9], &mac.to_le_bytes());
+    }
+
+    #[test]
+    fn set_low_latency_encodes_0x29_plus_flag() {
+        assert_eq!(encode_set_low_latency(true), [0x29, 1]);
+        assert_eq!(encode_set_low_latency(false), [0x29, 0]);
     }
 }

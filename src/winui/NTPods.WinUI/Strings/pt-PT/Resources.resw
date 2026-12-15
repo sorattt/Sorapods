@@ -77,6 +77,12 @@
   <data name="BatteryLeftLabel.Text" xml:space="preserve"><value>Esquerdo</value></data>
   <data name="BatteryRightLabel.Text" xml:space="preserve"><value>Direito</value></data>
   <data name="BatteryCaseLabel.Text" xml:space="preserve"><value>Estojo</value></data>
+  <!-- Origem do nível do estojo (BatteryCard, composto em código). -->
+  <data name="BatteryCaseSrc_Aap" xml:space="preserve"><value>Direto · {0}</value></data>
+  <data name="BatteryCaseSrc_AapNoTime" xml:space="preserve"><value>Direto</value></data>
+  <data name="BatteryCaseSrc_Ble" xml:space="preserve"><value>Estimado</value></data>
+  <data name="BatteryCaseSrc_Cached" xml:space="preserve"><value>Última leitura · {0}</value></data>
+  <data name="BatteryCaseSrc_CachedNoTime" xml:space="preserve"><value>Última leitura</value></data>
 
   <!-- ===== VolumeCard ===== -->
   <data name="VolumeTitle.Text" xml:space="preserve"><value>Volume</value></data>
@@ -221,6 +227,10 @@
   <data name="Settings_DefaultUiChanged_Title" xml:space="preserve"><value>Interface predefinida alterada</value></data>
   <data name="Settings_DefaultUiChanged_Message" xml:space="preserve"><value>A app iced será a interface predefinida da próxima vez que abrires o NTPods.</value></data>
 
+  <data name="SettingsPlaybackAutoSwitchToggle.Header" xml:space="preserve"><value>Ligar ao reproduzir áudio neste PC</value></data>
+  <data name="SettingsPlaybackAutoSwitchHint.Text" xml:space="preserve"><value>Tenta trazer os AirPods de volta a este PC quando começa música ou vídeo; nunca os tira em silêncio, e pausar não faz o PC desligar.</value></data>
+  <data name="SettingsExperimentalRoutingToggle.Header" xml:space="preserve"><value>Alternância automática com o iPhone (experimental)</value></data>
+  <data name="SettingsExperimentalRoutingHint.Text" xml:space="preserve"><value>Anuncia temporariamente um identificador Apple a dispositivos Bluetooth próximos. Se estiverem ligados, coloque os auriculares na caixa e retire-os novamente. Tenta manter as duas ligações: reproduzir música ou vídeo em qualquer dos dispositivos tenta a alternância, e pausar no PC não o desliga.</value></data>
   <!-- ===== MultipointCard ===== -->
   <data name="MultipointTitle.Text" xml:space="preserve"><value>Partilhadas com</value></data>
   <data name="Multipoint_OnlyThisPc" xml:space="preserve"><value>Só este PC está ligado</value></data>

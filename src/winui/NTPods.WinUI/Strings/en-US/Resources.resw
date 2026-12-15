@@ -86,6 +86,12 @@
   <data name="BatteryLeftLabel.Text" xml:space="preserve"><value>Left</value></data>
   <data name="BatteryRightLabel.Text" xml:space="preserve"><value>Right</value></data>
   <data name="BatteryCaseLabel.Text" xml:space="preserve"><value>Case</value></data>
+  <!-- Case-level provenance note (BatteryCard, rendered from code). -->
+  <data name="BatteryCaseSrc_Aap" xml:space="preserve"><value>Direct · {0}</value></data>
+  <data name="BatteryCaseSrc_AapNoTime" xml:space="preserve"><value>Direct</value></data>
+  <data name="BatteryCaseSrc_Ble" xml:space="preserve"><value>Estimated</value></data>
+  <data name="BatteryCaseSrc_Cached" xml:space="preserve"><value>Last reading · {0}</value></data>
+  <data name="BatteryCaseSrc_CachedNoTime" xml:space="preserve"><value>Last reading</value></data>
 
   <!-- ===== VolumeCard ===== -->
   <data name="VolumeTitle.Text" xml:space="preserve"><value>Volume</value></data>
@@ -266,7 +272,19 @@
   <data name="SettingsGlobalHotkeyHint.Text" xml:space="preserve"><value>Press Ctrl+Alt+A anywhere to immediately pull AirPods to this PC, or disconnect and release them.</value></data>
   <data name="SettingsGlobalHotkeyConflict.Text" xml:space="preserve"><value>Ctrl+Alt+A is already used by another app and could not be registered.</value></data>
   <data name="SettingsPlaybackAutoSwitchToggle.Header" xml:space="preserve"><value>Auto-connect when this PC plays audio</value></data>
-  <data name="SettingsPlaybackAutoSwitchHint.Text" xml:space="preserve"><value>Pulls AirPods back when real audio plays while buds are awake nearby; never steals while silent.</value></data>
-  <data name="SettingsIdleReleaseToggle.Header" xml:space="preserve"><value>Auto-release after 5 s of PC silence</value></data>
-  <data name="SettingsIdleReleaseHint.Text" xml:space="preserve"><value>Off by default so pausing a video never drops the link; pair with iOS Shortcuts to switch back to iPhone.</value></data>
+  <data name="SettingsPlaybackAutoSwitchHint.Text" xml:space="preserve"><value>Tries to switch the AirPods back here when music or video starts on this PC; never steals while silent, and pausing does not make the PC disconnect them.</value></data>
+  <data name="SettingsExperimentalRoutingToggle.Header" xml:space="preserve"><value>Auto-switch with iPhone (experimental)</value></data>
+  <data name="SettingsExperimentalRoutingHint.Text" xml:space="preserve"><value>Temporarily advertises an Apple device ID to nearby Bluetooth devices. If connected, return the earbuds to the case and take them out again. Tries to keep both devices connected: playing music or video on either device attempts the switch, and pausing on this PC never makes it disconnect.</value></data>
+
+  <!-- ===== Audio & wearing experience ===== -->
+  <data name="SettingsAudioExperience.Text" xml:space="preserve"><value>Audio &amp; wearing</value></data>
+  <data name="SettingsEarDetectionToggle.Header" xml:space="preserve"><value>Automatic ear detection (pause on removal, resume on wear)</value></data>
+  <data name="SettingsEarDetectionHint.Text" xml:space="preserve"><value>Automatically pauses active media when a bud is removed and resumes when both are back in your ears.</value></data>
+  <data name="SettingsLowLatencyToggle.Header" xml:space="preserve"><value>Low-latency game mode (force SBC codec)</value></data>
+  <data name="SettingsLowLatencyHint.Text" xml:space="preserve"><value>Masks high-buffer AAC via the bridge so Windows negotiates lower-latency SBC (~80–120 ms less delay); reconnects for ~2 s when toggled.</value></data>
+  <data name="Overlay_LowLatencyOn" xml:space="preserve"><value>Low-latency mode (SBC) — reconnecting…</value></data>
+  <data name="Overlay_LowLatencyOff" xml:space="preserve"><value>High-quality mode (AAC) — reconnecting…</value></data>
+  <data name="Overlay_LowLatencyPendingOn" xml:space="preserve"><value>Low-latency mode (SBC) saved — reconnect AirPods to apply</value></data>
+  <data name="Overlay_LowLatencyPendingOff" xml:space="preserve"><value>High-quality mode (AAC) saved — reconnect AirPods to apply</value></data>
+  <data name="BatteryHeadphoneLabel.Text" xml:space="preserve"><value>Headphones</value></data>
 </root>

@@ -10,9 +10,9 @@ using Windows.Graphics;
 
 namespace NTPods.WinUI.Popup;
 
-/// A borderless, always-on-top, no-taskbar island that slides down from the
-/// top-centre of the work area when the AirPods connect, holds ~4s, then slides
-/// back up and closes itself.
+/// A borderless, always-on-top, no-taskbar island that slides in from the
+/// bottom-right corner of the work area when the AirPods connect, holds ~4s,
+/// then slides back out and closes itself.
 ///
 /// It hosts an <see cref="IslandView"/> on a DesktopAcrylic backdrop with
 /// DWM-rounded corners, so the whole window IS the rounded translucent card —
@@ -32,7 +32,9 @@ public sealed class IslandWindow : Window
     // from the view's DesiredSize; this fallback is only used if that measure fails.
     private const double DesignWidthDip = 300;
     private const double FallbackHeightDip = 210;
-    private const double TopMarginDip = 12;
+    // Gap between the card and the right/bottom edge of the work area. WorkArea
+    // already excludes the taskbar (on any edge), so this also keeps clear of it.
+    private const double EdgeMarginDip = 12;
 
     // Animation timing.
     private const double SlideMs = 300;
@@ -46,16 +48,26 @@ public sealed class IslandWindow : Window
 
     private Phase _phase = Phase.In;
     private bool _shown;
-    private bool _prepared;
     private bool _loaded;
     private bool _closed;
+    private bool _rootHooked;
 
-    // Physical-pixel geometry, computed once the XamlRoot scale is known.
+    // Physical-pixel geometry. Recomputed for the current content and display on
+    // every show (DPI, work area and content height can all change between shows).
     private int _width;
     private int _height;
-    private int _centerX;
+    private int _targetX;
     private int _targetY;
+    private int _startX;
     private int _startY;
+
+    // The work area (physical px) of the display this show is anchored to, a
+    // point at its centre, and the DPI scale last used. Kept so a scale change
+    // mid-show reflows against the same display even if the sliding window is
+    // straddling two monitors.
+    private RectInt32 _work;
+    private PointInt32 _workAnchor;
+    private double _scale = 1.0;
 
     public IslandWindow()
     {
@@ -72,6 +84,9 @@ public sealed class IslandWindow : Window
         // Geometry + the slide-in start once the content is laid out (its
         // XamlRoot — and therefore the rasterization scale — is available then).
         _view.Loaded += OnViewLoaded;
+        // Re-anchor when the content's height changes while visible (message mode
+        // vs the connection card, wrapped text, ...).
+        _view.SizeChanged += OnViewSizeChanged;
 
         Closed += (_, _) => { _closed = true; try { _timer.Stop(); } catch { } };
     }
@@ -86,13 +101,21 @@ public sealed class IslandWindow : Window
 
     /// Show the island for a fresh connection, or — if one is already on screen —
     /// re-populate it and reset the hold so reconnect spam never stacks popups.
-    public void ShowConnected(Snapshot s)
+    public void ShowConnected(Snapshot s) => ShowCore(() => _view.Apply(s));
+
+    /// Show a daemon overlay as the island (message mode) instead of a
+    /// Windows toast — same slide/hold as the connection card.
+    public void ShowMessage(string title, string body, string? model = null) =>
+        ShowCore(() => _view.ApplyMessage(title, body, model));
+
+    /// Shared show path for both the connection snapshot and an overlay message.
+    private void ShowCore(Action applyContent)
     {
         if (_closed) return;
         try
         {
             ApplyTheme();
-            _view.Apply(s);
+            applyContent();
 
             if (!_shown)
             {
@@ -110,51 +133,12 @@ public sealed class IslandWindow : Window
             }
             else
             {
-                // Already visible: snap to the resting spot and restart the hold.
+                // Already visible: re-layout for the new content, snap to the
+                // resting corner and restart the hold.
                 _view.Opacity = 1;
                 _phase = Phase.Hold;
                 _clock.Restart();
-                if (_prepared)
-                {
-                    try { AppWindow.Move(new PointInt32(_centerX, _targetY)); } catch { }
-                }
-                try { AppWindow.Show(false); } catch { }
-                if (!_timer.IsRunning) _timer.Start();
-            }
-        }
-        catch
-        {
-            // Never let a popup refresh crash the app.
-        }
-    }
-
-    /// Show a daemon overlay as the centred island (message mode) instead of a
-    /// Windows toast — same slide/hold as the connection card.
-    public void ShowMessage(string title, string body, string? model = null)
-    {
-        if (_closed) return;
-        try
-        {
-            ApplyTheme();
-            _view.ApplyMessage(title, body, model);
-
-            if (!_shown)
-            {
-                _shown = true;
-                try { ApplyExStyles(); } catch { }
-                try { RoundCorners(); } catch { }
-                AppWindow.Show(false);
-                if (_loaded) StartSlideIn(); // reuse after a hide (see ShowConnected)
-            }
-            else
-            {
-                _view.Opacity = 1;
-                _phase = Phase.Hold;
-                _clock.Restart();
-                if (_prepared)
-                {
-                    try { AppWindow.Move(new PointInt32(_centerX, _targetY)); } catch { }
-                }
+                try { Prepare(); AppWindow.Move(new PointInt32(_targetX, _targetY)); } catch { }
                 try { AppWindow.Show(false); } catch { }
                 if (!_timer.IsRunning) _timer.Start();
             }
@@ -184,13 +168,31 @@ public sealed class IslandWindow : Window
     {
         _loaded = true;
         if (_closed) return;
+
+        // DPI scale changes (Windows display scaling, or the window landing on
+        // another monitor) fire XamlRoot.Changed. Recompute so the card stays
+        // crisp and pinned to the bottom-right corner at the new scale.
+        if (!_rootHooked)
+        {
+            try
+            {
+                if (_view.XamlRoot is { } root)
+                {
+                    root.Changed += OnXamlRootChanged;
+                    _rootHooked = true;
+                }
+            }
+            catch { }
+        }
+
         // A show requested before the view had loaded (the first show) starts here,
         // once the XamlRoot/scale is available.
         if (_shown) StartSlideIn();
     }
 
-    /// Begin the slide-in → hold → slide-out cycle from the top. Callable on every
-    /// show (the first waits for OnViewLoaded; reuse-after-hide calls it directly).
+    /// Begin the slide-in → hold → slide-out cycle from the bottom-right corner.
+    /// Callable on every show (the first waits for OnViewLoaded; reuse-after-hide
+    /// calls it directly).
     private void StartSlideIn()
     {
         if (_closed) return;
@@ -199,7 +201,7 @@ public sealed class IslandWindow : Window
             Prepare();
             _phase = Phase.In;
             _view.Opacity = 0;
-            try { AppWindow.Move(new PointInt32(_centerX, _startY)); } catch { }
+            try { AppWindow.Move(new PointInt32(_startX, _startY)); } catch { }
             _clock.Restart();
             if (!_timer.IsRunning) _timer.Start();
         }
@@ -211,35 +213,50 @@ public sealed class IslandWindow : Window
     }
 
     /// Compute physical-pixel size/position from the current display work area and
-    /// the content's rasterization scale.
+    /// the content's rasterization scale. Called on every show: the card is taller
+    /// or shorter depending on its content (connection card vs message mode) and
+    /// the DPI / work area may have changed since the last show.
     private void Prepare()
     {
-        if (_prepared) return;
+        ApplyGeometry(PopupPlacement.WorkAreaFor(this), PopupPlacement.ScaleFor(_view));
+    }
 
-        double scale = _view.XamlRoot?.RasterizationScale ?? 1.0;
-        if (scale <= 0) scale = 1.0;
+    /// Measure the content at the design width and pin the card's resting spot
+    /// to the bottom-right corner of <paramref name="work"/>.
+    private void ApplyGeometry(RectInt32 work, double scale)
+    {
+        _work = work;
+        _workAnchor = new PointInt32(work.X + work.Width / 2, work.Y + work.Height / 2);
+        _scale = scale;
 
         // Measure the card's NATURAL height at the fixed width. ActualHeight here
         // is the (screen-tall) window it currently fills — circular — which made
-        // the popup gigantic; DesiredSize is the content's real ~92px.
+        // the popup gigantic; DesiredSize is the content's real height.
         _view.Measure(new Windows.Foundation.Size(DesignWidthDip, double.PositiveInfinity));
         double heightDip = _view.DesiredSize.Height > 0 ? _view.DesiredSize.Height : FallbackHeightDip;
 
-        _width = (int)Math.Ceiling(DesignWidthDip * scale);
-        _height = (int)Math.Ceiling(heightDip * scale);
-        try { AppWindow.Resize(new SizeInt32(_width, _height)); } catch { }
+        int width = (int)Math.Ceiling(DesignWidthDip * scale);
+        int height = (int)Math.Ceiling(heightDip * scale);
+        if (width != _width || height != _height)
+        {
+            _width = width;
+            _height = height;
+            try { AppWindow.Resize(new SizeInt32(_width, _height)); } catch { }
+        }
 
-        // Centre horizontally on the display containing this window; rest a small
-        // margin above the bottom of the work area, and slide in from off the
-        // bottom edge (rising up into view, then sliding back down to close).
-        var area = DisplayArea.GetFromWindowId(AppWindow.Id, DisplayAreaFallback.Nearest);
-        var work = area.WorkArea;
-        int margin = (int)Math.Round(TopMarginDip * scale);
-        _centerX = work.X + (work.Width - _width) / 2;
-        _targetY = work.Y + work.Height - _height - margin;
-        _startY = work.Y + work.Height; // fully off the bottom
+        // Rest in the bottom-right corner of the work area (the work area excludes
+        // the taskbar). On a multi-monitor desktop WorkArea is in virtual-screen
+        // physical pixels, so a display left of / above the primary (negative
+        // coordinates) works the same.
+        var target = PopupPlacement.BottomRight(_work, _width, _height, scale, EdgeMarginDip);
+        _targetX = target.X;
+        _targetY = target.Y;
 
-        _prepared = true;
+        // Keep the animation on the original screen when an adjacent monitor
+        // shares the right or bottom edge. The content fades in as it slides.
+        bool multiple = DisplayArea.FindAll().Count > 1;
+        _startX = _work.X + _work.Width - (multiple ? _width : 0);
+        _startY = _work.Y + _work.Height - (multiple ? _height : 0);
     }
 
     // ---- Slide / hold / slide-out driver ----------------------------------
@@ -258,7 +275,7 @@ public sealed class IslandWindow : Window
                 {
                     double t = Math.Clamp(elapsed / SlideMs, 0, 1);
                     double k = EaseOut(t);
-                    Move(Lerp(_startY, _targetY, k));
+                    Move(Lerp(_startX, _targetX, k), Lerp(_startY, _targetY, k));
                     _view.Opacity = t;
                     if (t >= 1)
                     {
@@ -281,7 +298,7 @@ public sealed class IslandWindow : Window
                 {
                     double t = Math.Clamp(elapsed / SlideMs, 0, 1);
                     double k = EaseOut(t);
-                    Move(Lerp(_targetY, _startY, k));
+                    Move(Lerp(_targetX, _startX, k), Lerp(_targetY, _startY, k));
                     _view.Opacity = 1 - t;
                     if (t >= 1)
                     {
@@ -299,9 +316,56 @@ public sealed class IslandWindow : Window
         }
     }
 
-    private void Move(double y)
+    private void Move(double x, double y)
     {
-        try { AppWindow.Move(new PointInt32(_centerX, (int)Math.Round(y))); } catch { }
+        try { AppWindow.Move(new PointInt32((int)Math.Round(x), (int)Math.Round(y))); } catch { }
+    }
+
+    /// The window's DPI scale changed while it is on screen: re-measure and keep
+    /// the resting card anchored to the bottom-right corner at the new scale.
+    private void OnXamlRootChanged(XamlRoot sender, XamlRootChangedEventArgs args)
+    {
+        if (_closed || !_shown) return;
+        try
+        {
+            _view.DispatcherQueue.TryEnqueue(() =>
+            {
+                if (_closed || !_shown) return;
+                try
+                {
+                    double scale = _view.XamlRoot?.RasterizationScale ?? 1.0;
+                    if (scale <= 0 || Math.Abs(scale - _scale) < 0.0001) return;
+                    // Re-anchor against the SAME display this show started on:
+                    // the sliding window may be straddling two monitors right now.
+                    var area = DisplayArea.GetFromPoint(_workAnchor, DisplayAreaFallback.Nearest);
+                    ApplyGeometry(area.WorkArea, scale);
+                    if (_phase == Phase.Hold) Move(_targetX, _targetY);
+                }
+                catch { }
+            });
+        }
+        catch { }
+    }
+
+    /// The content's height changed while visible (message mode vs the connection
+    /// card, a wrapped message, ...): re-measure and keep the corner pinned.
+    private void OnViewSizeChanged(object sender, SizeChangedEventArgs e)
+    {
+        if (_closed || !_shown || _phase != Phase.Hold) return;
+        try
+        {
+            _view.DispatcherQueue.TryEnqueue(() =>
+            {
+                if (_closed || !_shown || _phase != Phase.Hold) return;
+                try
+                {
+                    Prepare();
+                    Move(_targetX, _targetY);
+                }
+                catch { }
+            });
+        }
+        catch { }
     }
 
     /// End the current popup. Deliberately does NOT call Window.Close(): closing a
@@ -317,6 +381,9 @@ public sealed class IslandWindow : Window
         try { _timer.Stop(); } catch { }
         try { AppWindow.Hide(); } catch { }
         _shown = false;
+        // The window is reused. Do not let the off-screen exit position
+        // select a different display for the next notification.
+        Move(_targetX, _targetY);
         _phase = Phase.In;
     }
 

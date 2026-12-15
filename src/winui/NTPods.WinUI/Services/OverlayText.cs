@@ -24,6 +24,10 @@ public static class OverlayText
         ["Microphone in use — hi-res on"] = "Overlay_MicInUse",
         ["Microphone released — restoring stereo…"] = "Overlay_MicReleasing",
         ["Stereo restored"] = "Overlay_StereoRestored",
+        ["Low-latency mode (SBC) — reconnecting…"] = "Overlay_LowLatencyOn",
+        ["High-quality mode (AAC) — reconnecting…"] = "Overlay_LowLatencyOff",
+        ["Low-latency mode (SBC) — reconnect to apply"] = "Overlay_LowLatencyPendingOn",
+        ["High-quality mode (AAC) — reconnect to apply"] = "Overlay_LowLatencyPendingOff",
     };
 
     /// Localize a daemon overlay body, falling back to the original text.

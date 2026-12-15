@@ -11,6 +11,7 @@
 mod a2dp;
 mod aap;
 mod bt;
+mod case_battery;
 mod devnode;
 mod driver;
 mod eld;
@@ -21,11 +22,16 @@ mod hrdb;
 mod le;
 mod media;
 mod micpipe;
+mod output_route;
+mod preconnect;
 mod rename;
+mod routing_sdp;
+mod smart_routing;
 mod volume;
+mod wear_route;
 
 use std::ptr;
-use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -108,7 +114,11 @@ fn battery_text(b: &ntpods_ipc::Battery, connected: bool) -> String {
         return "Disconnected".to_string();
     }
     let f = |v: Option<u8>| v.map(|p| format!("{p}%")).unwrap_or_else(|| "—".into());
-    format!("Left {}   Right {}   Case {}", f(b.left), f(b.right), f(b.case))
+    let mut text = format!("Left {}   Right {}", f(b.left), f(b.right));
+    if b.case_source == ipc::CaseSource::Aap {
+        text.push_str(&format!("   Case {}", f(b.case)));
+    }
+    text
 }
 
 /// Format an optional percent for the battery diagnostic log.
@@ -196,20 +206,16 @@ struct Ctx {
     /// the second may resume by itself. Cleared by Connect / Repair.
     user_disconnected: Arc<AtomicBool>,
     /// Latest BLE `0x07` proximity advert: when it arrived and whether the buds
-    /// were "awake" (lid open OR a bud out of the case). The 500 ms playback
+    /// were "awake" (lid open OR a bud out of the case). The playback
     /// watcher uses this to be sure the buds are actually near/in ears before it
     /// pages them for a playback-driven switch (never page a cased pair).
     ble_awake: Arc<Mutex<Option<(Instant, bool)>>>,
-    /// The user pressed "Connect" / "Repair connection" by hand. It means "do not
-    /// auto-release this on the 15 s idle timer until it has actually played
-    /// something" — otherwise a manual connect (to lower ANC, say) is kicked 15 s
-    /// later. Cleared the moment this host starts playing, or on Disconnect.
-    manual_connect: Arc<AtomicBool>,
-    /// When the idle timer last released the link for another device. In the 8 s
-    /// after that, `run_receiver` must NOT treat a still-"connected" Windows link
-    /// as a passive return and pull the AAP session back, or it fights the ACL
-    /// teardown that Windows is doing right now.
-    idle_released_at: Arc<Mutex<Option<Instant>>>,
+    /// A bounded automatic page. Manual connects retain the longer timeout.
+    auto_attempt: Arc<Mutex<Option<AutoAttempt>>>,
+    preconnect: Arc<Mutex<preconnect::Preconnect>>,
+    wear: Arc<AtomicU16>,
+    // Acquire after state, never before it.
+    case_meter: Arc<Mutex<case_battery::Meter>>,
     /// When the last reclaim campaign ended. Cooldown: a phone that really owns
     /// the buds (a call — tier 1 on its side) must not be fought over and over.
     last_reclaim: Arc<Mutex<Option<Instant>>>,
@@ -224,9 +230,18 @@ struct Ctx {
     /// Auto-switch to this PC when audible playback starts while AirPods are
     /// awake nearby (persisted to config.json; default `true`).
     playback_auto_switch: Arc<AtomicBool>,
-    /// Auto-release ACL after 5 s of PC silence (persisted to config.json;
-    /// default `false` so pausing a video never drops the connection).
-    idle_release_enabled: Arc<AtomicBool>,
+    routing: Arc<Mutex<Option<smart_routing::Router>>>,
+    /// In-ear detection auto-pause/resume (persisted to config.json; default `true`).
+    ear_detection_enabled: Arc<AtomicBool>,
+    /// Low-latency A2DP mode — mask AAC via bridge AVDTP proxy to force SBC
+    /// (persisted to config.json; default `false`).
+    low_latency_mode: Arc<AtomicBool>,
+    /// Monotonic generation for low-latency codec-switch reconnect tasks. Any
+    /// newer SetLowLatency / Disconnect / Connect / Repair bumps this so a
+    /// stale 1.5 s delayed reconnect aborts cleanly instead of overriding the
+    /// user's latest action (Issue 06).
+    low_latency_gen: Arc<AtomicU64>,
+    codec_switch: Arc<Mutex<CodecSwitch>>,
     /// AirPodsBridge.Service state listener (for `RetryBridge`). `None` until the
     /// supervisor is started in `main`.
     bridge: Arc<Mutex<Option<driver::BridgeService>>>,
@@ -234,6 +249,152 @@ struct Ctx {
 }
 
 impl Ctx {
+    fn cancel_codec_switch(&self) {
+        let mut switch = self.codec_switch.lock().unwrap();
+        self.low_latency_gen.fetch_add(1, Ordering::SeqCst);
+        *switch = CodecSwitch::default();
+    }
+
+    fn set_wear(&self, transition: Option<bool>) {
+        if let Some(cased) = transition {
+            let status = if cased { output_route::CASE } else { output_route::OUT };
+            self.wear.store(status, Ordering::Release);
+            log(if cased { "output: both in case" } else { "output: bud out" });
+        }
+    }
+
+    // Serialize the BLE callback and the playback watcher. Only the winner
+    // should ask Windows to bring up A2DP. The receiver consumes the intent.
+    fn request_auto_connection(&self, passive: bool) {
+        self.start_auto_connection(passive, false);
+    }
+
+    fn start_auto_connection(&self, passive: bool, retried: bool) {
+        let mut pending = self.auto_attempt.lock().unwrap();
+        if self.user_disconnected.load(Ordering::Acquire)
+            || !self.playback_auto_switch.load(Ordering::Relaxed)
+        {
+            return;
+        }
+        let s = self.state.lock().unwrap();
+        if s.connected || (passive && !s.experimental_routing) {
+            return;
+        }
+        drop(s);
+        if self.connect_requested
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        let started = Instant::now();
+        *pending = Some(AutoAttempt::start(passive, started, retried));
+        self.preconnect.lock().unwrap().clear_unavailable();
+        let ctx_res = self.clone();
+        if passive {
+            log("routing: preconnect requested");
+            audio_request_on_result(self.mac, true, "preconnect", move |ok| {
+                if !ok {
+                    ctx_res.note_auto_audio_unavailable(started, true);
+                }
+            });
+        } else {
+            log("auto-switch: PC playback detected while AirPods awake nearby → switching to PC");
+            audio_request_on_result(self.mac, true, "playback-switch", move |ok| {
+                if !ok {
+                    ctx_res.note_auto_audio_unavailable(started, false);
+                }
+            });
+        }
+    }
+
+    fn note_auto_audio_unavailable(&self, started: Instant, passive: bool) {
+        let mut pending = self.auto_attempt.lock().unwrap();
+        let Some(a) = pending.as_mut().filter(|a| a.started == started && !a.retried) else {
+            return;
+        };
+        a.device_unavailable = true;
+        if passive {
+            self.preconnect.lock().unwrap().mark_unavailable();
+        }
+    }
+
+    /// Called when `AirPodsBridgeService` transitions to `running` (e.g. after
+    /// wake from sleep). If an automatic preconnect failed because Windows had
+    /// no Bluetooth audio endpoint ready yet, perform at most one recovery retry
+    /// while the buds are nearby and auto-switching is allowed (Issue 01).
+    fn on_bridge_running(&self) {
+        if self.mac == 0 {
+            return;
+        }
+        let now = Instant::now();
+        let nearby = ble_awake_recently(*self.ble_awake.lock().unwrap(), now, Duration::from_secs(30));
+        let user_disc = self.user_disconnected.load(Ordering::Acquire);
+        let auto_on = self.playback_auto_switch.load(Ordering::Relaxed);
+        let (connected, experimental) = {
+            let s = self.state.lock().unwrap();
+            if s.bridge_state != "running" {
+                return;
+            }
+            (s.connected, s.experimental_routing)
+        };
+        let os_connected = bt::is_connected(self.mac);
+        let eligible = !connected && !os_connected && !user_disc && auto_on && experimental;
+
+        // Case 1: an automatic attempt is still in flight.
+        {
+            let mut pending = self.auto_attempt.lock().unwrap();
+            if let Some(a) = pending.as_mut() {
+                a.bridge_recovered = true;
+                if a.device_unavailable && !a.retried && eligible && nearby && self.connect_requested.load(Ordering::Acquire) {
+                    a.retried = true;
+                    a.device_unavailable = false;
+                    a.bridge_recovered = false;
+                    a.started = now;
+                    if a.passive {
+                        self.preconnect.lock().unwrap().consume_retry();
+                    }
+                    log("routing: bridge recovered after unavailable BT audio device — retrying preconnect once");
+                    audio_request(self.mac, true, "bridge-recovery-retry");
+                    return;
+                }
+                if !eligible {
+                    self.preconnect.lock().unwrap().clear_unavailable();
+                }
+                return;
+            }
+        }
+
+        // A delayed first page still has its retry. A recovery page after
+        // timeout has already spent it, even if playback subsequently starts.
+        let can_start = eligible && !self.connect_requested.load(Ordering::Acquire);
+        let (retry, first) = {
+            let mut pre = self.preconnect.lock().unwrap();
+            let retry = pre.recover_after_unavailable(nearby, can_start);
+            let first = pre.take_deferred(now, can_start && nearby && !retry);
+            (retry, first)
+        };
+        if retry || first {
+            log(if retry { "routing: bridge restored, retrying unavailable preconnect once" }
+                else { "routing: bridge restored, starting deferred preconnect" });
+            self.start_auto_connection(true, retry);
+        }
+    }
+
+    fn sync_routing_control(&self) {
+        if self.mac == 0 { return; }
+        let bridge = self.bridge.lock().unwrap();
+        if let Some(svc) = bridge.as_ref() {
+            let enabled = self.state.lock().unwrap().experimental_routing;
+            let sent = svc.set_shared_routing(self.mac, enabled);
+            log(&format!("bridge: shared routing control enabled={enabled} sent={sent}"));
+        }
+    }
+
+    fn routing_peer(&self) -> bool {
+        self.routing.lock().unwrap().as_ref().is_some_and(|r| r.session.has_peer())
+    }
+
     /// Queue one NDJSON event for every client (never blocks — each client's
     /// writer thread drains its own queue). Drops clients whose writer has gone.
     fn send_event(&self, ev: &Event) {
@@ -246,13 +407,17 @@ impl Ctx {
     fn push_state(&self) {
         let snap = {
             let mut s = self.state.lock().unwrap();
+            let connected = s.connected;
+            if !connected { s.multipoint.clear(); }
+            self.case_meter.lock().unwrap().expire(&mut s.battery, connected, case_battery::now());
             s.mic_recording = self.mic_on.load(Ordering::Relaxed);
             s.mic_available = self.pipe.is_open();
             s.auto_mode = self.auto_mode.load(Ordering::Relaxed);
             s.dev_name = self.dev_name.lock().unwrap().clone();
             s.stereo_lock = self.stereo_lock.load(Ordering::Relaxed);
             s.playback_auto_switch = self.playback_auto_switch.load(Ordering::Relaxed);
-            s.idle_release_enabled = self.idle_release_enabled.load(Ordering::Relaxed);
+            s.ear_detection_enabled = self.ear_detection_enabled.load(Ordering::Relaxed);
+            s.low_latency_mode = self.low_latency_mode.load(Ordering::Relaxed);
             s.clone()
         };
         self.send_event(&Event::State(snap));
@@ -568,10 +733,66 @@ impl Tier {
 // ---- Playback-driven smart switching (macOS-like) -------------------------
 //
 // The whole policy lives in these pure types so it can be unit-tested without
-// threads, COM, or a real pair of AirPods. The 500 ms watcher in `main()` feeds
+// threads, COM, or a real pair of AirPods. The playback watcher in `main()` feeds
 // one `TickInput` per tick and applies the returned `Decisions` to the shared
 // `Ctx`. Keeping the branch logic here (rather than inline in the thread) is the
 // only way to cover the case matrix deterministically.
+
+fn wake_after_silence(experimental: bool, last_sound: Option<Instant>, now: Instant) -> bool {
+    !experimental || last_sound.is_none_or(|t|
+        now.saturating_duration_since(t) >= Duration::from_millis(500))
+}
+
+const PLAYBACK_POLL: Duration = Duration::from_millis(120);
+
+#[derive(Clone, Copy)]
+struct AutoAttempt {
+    passive: bool,
+    started: Instant,
+    saw_link: bool,
+    retried: bool,
+    device_unavailable: bool,
+    bridge_recovered: bool,
+}
+
+impl AutoAttempt {
+    fn new(passive: bool, started: Instant) -> Self {
+        Self::start(passive, started, false)
+    }
+
+    fn start(passive: bool, started: Instant, retried: bool) -> Self {
+        Self {
+            passive,
+            started,
+            saw_link: false,
+            retried,
+            device_unavailable: false,
+            bridge_recovered: false,
+        }
+    }
+
+    fn retry(self, now: Instant, nearby: bool, audible: bool, exit: bool) -> Option<Self> {
+        let recovered = self.device_unavailable && self.bridge_recovered;
+        // Only a failed automatic connection may retry. Never fight a
+        // deliberate handoff after AAP has already been established.
+        if self.retried || !nearby || !(self.saw_link || audible || exit || recovered) {
+            return None;
+        }
+        Some(Self { retried: true, ..Self::new(self.passive, now) })
+    }
+
+    // Give the ongoing classic Bluetooth page the radio. Silent preconnection
+    // still needs the lid/exit updates for its one allowed retry.
+    fn needs_scan(self, now: Instant) -> bool {
+        self.passive || self.expired(now)
+    }
+
+    fn expired(self, now: Instant) -> bool {
+        // A failed Windows page ended after ~5.2s on this adapter. Waiting
+        // another 12s for AAP alone would mask the next real case exit.
+        now.saturating_duration_since(self.started) >= Duration::from_millis(5500)
+    }
+}
 
 /// Tunables for [`SwitchState`]. Production uses [`Default`]; tests override to
 /// keep the clocks small and readable.
@@ -582,46 +803,34 @@ struct SwitchConfig {
     switch_cooldown: Duration,
     /// How recent the BLE `0x07` advert must be for its `awake` state to count.
     ble_awake_recent: Duration,
-    /// Consecutive "really audible" ticks (~500 ms each) before we switch.
+    /// Consecutive "really audible" ticks (~120 ms each) before we switch.
     audible_ticks: u32,
-    /// Consecutive silent ticks that re-arm a disarmed switch (3 s @ 500 ms).
+    /// Consecutive silent ticks that re-arm a disarmed switch (360 ms @ 120 ms).
     silent_ticks_rearm: u32,
-    /// Consecutive fully-silent ticks before an idle release (5 s @ 500 ms).
-    idle_release_polls: u32,
-    /// Consecutive fully-silent ticks before releasing a manual connect (15 s @ 500 ms).
-    manual_idle_release_polls: u32,
 }
 
 impl Default for SwitchConfig {
     fn default() -> Self {
         Self {
-            switch_cooldown: Duration::from_secs(20),
+            switch_cooldown: Duration::from_millis(800),
             ble_awake_recent: Duration::from_secs(180),
             audible_ticks: 2,
-            silent_ticks_rearm: 6,
-            idle_release_polls: 10,
-            manual_idle_release_polls: 30,
+            silent_ticks_rearm: 3,
         }
     }
 }
 
-/// One 500 ms sample of everything the decision needs. `Instant` rather than
+/// One playback sample of everything the decision needs. `Instant` rather than
 /// `SystemTime` so tests can use a virtual monotonic clock.
 #[derive(Clone, Copy, Debug)]
 struct TickInput {
     connected: bool,
     connect_requested: bool,
     user_disconnected: bool,
-    manual_connect: bool,
     /// Strict: `audible || mic` — must be genuinely making sound / using the mic.
     playing_for_switch: bool,
-    /// Loose: `audible || smtc || mic` — used to decide the session is still held
-    /// (bridges a video call gap / track change where SMTC still says Playing).
-    holding_playback: bool,
     /// User toggle: pull AirPods to PC when audible playback starts (default `true`).
     playback_auto_switch: bool,
-    /// User toggle: release ACL after 5 s of PC silence (default `false`).
-    idle_release_enabled: bool,
     ble_awake: Option<(Instant, bool)>,
     now: Instant,
 }
@@ -631,16 +840,9 @@ struct TickInput {
 struct Decisions {
     /// Issue `audio_request(mac, true, "playback-switch")`.
     switch_to_pc: bool,
-    /// Issue `audio_request(mac, false, "idle-release")`.
-    idle_release: bool,
-    /// `manual_connect.store(false)`.
-    clear_manual_connect: bool,
-    /// `connect_requested.store(false)` (idle release).
-    clear_connect_requested: bool,
 }
 
-/// Bounded counter state for the two half-machines. Holds no `Ctx`; the caller
-/// owns side effects.
+/// The playback watcher can request a connection, never a disconnect.
 #[derive(Debug)]
 struct SwitchState {
     cfg: SwitchConfig,
@@ -650,10 +852,6 @@ struct SwitchState {
     switch_armed: bool,
     audible_streak: u32,
     silent_streak: u32,
-    /// Consecutive fully-silent ticks while connected.
-    idle_polls: u32,
-    /// Set once the current connection has actually played something.
-    session_had_playback: bool,
     was_connected: bool,
     /// `None` = never switched (so the first switch is not blocked by cooldown).
     last_auto_switch: Option<Instant>,
@@ -670,59 +868,26 @@ impl SwitchState {
             switch_armed: true,
             audible_streak: 0,
             silent_streak: 0,
-            idle_polls: 0,
-            session_had_playback: false,
             was_connected: false,
             last_auto_switch: None,
         }
     }
 
-    /// Advance one 500 ms tick and return the side effects to apply.
+    /// Advance one playback tick and return the side effects to apply.
     fn tick(&mut self, i: &TickInput) -> Decisions {
         let mut d = Decisions::default();
         if i.connected {
-            // ---- connected: playback holds the session, silence releases it ----
-            if i.holding_playback {
-                self.idle_polls = 0;
-                self.session_had_playback = true;
-                d.clear_manual_connect = true; // manual connect → normal playback session
-            } else if i.idle_release_enabled {
-                self.idle_polls = self.idle_polls.saturating_add(1);
-                // Normal playback / passive session releases after `idle_release_polls`
-                // (5 s); an explicit manual "Connect" gets a longer grace window
-                // (`manual_idle_release_polls` = 15 s) so the user can inspect battery
-                // or toggle ANC without being cut off, yet still hands the buds back
-                // when they pick up their iPhone instead of holding the ACL forever.
-                let limit = if i.manual_connect {
-                    self.cfg.manual_idle_release_polls
-                } else {
-                    self.cfg.idle_release_polls
-                };
-                if self.idle_polls >= limit {
-                    d.idle_release = true;
-                    d.clear_connect_requested = true;
-                    d.clear_manual_connect = true;
-                    self.idle_polls = 0;
-                    self.session_had_playback = false;
-                }
-            } else {
-                // Idle release disabled (default): hold the connection steadily while
-                // the user pauses/resumes media; phone takes over via iOS Shortcuts or
-                // user releases via hotkey / Disconnect.
-                self.idle_polls = 0;
-            }
+            // Playback changes audio ownership only. Never release a Bluetooth link on silence.
             self.was_connected = true;
             self.audible_streak = 0;
             self.silent_streak = 0;
         } else {
             // ---- disconnected: watch for the PC starting to play ----
             if self.was_connected {
-                self.idle_polls = 0;
-                self.session_had_playback = false;
                 self.was_connected = false;
                 // If the PC was already silent when the phone took the buds, arm
                 // immediately so the very next PC playback pulls them back without
-                // an extra 3 s wait. If the PC was *still* playing, disarm so we do
+                // another silence window. If the PC was *still* playing, disarm so we do
                 // not fight a deliberate mid-playback switch to the phone.
                 self.switch_armed = !i.playing_for_switch;
             }
@@ -737,7 +902,11 @@ impl SwitchState {
                 // A sustained silence re-arms the switch (so the NEXT playback can
                 // grab the buds back, but a playback the user moved away from does
                 // not).
-                if self.silent_streak >= self.cfg.silent_ticks_rearm {
+                // A real return to the case also starts a new listening
+                // session, even when the game never stops rendering.
+                if self.silent_streak >= self.cfg.silent_ticks_rearm
+                    || i.ble_awake.is_some_and(|(_, awake)| !awake)
+                {
                     self.switch_armed = true;
                 }
                 let cooled = self
@@ -751,7 +920,6 @@ impl SwitchState {
                     self.switch_armed = false;
                     self.last_auto_switch = Some(i.now);
                     d.switch_to_pc = true;
-                    d.clear_manual_connect = true;
                 }
             } else {
                 // Connect already in flight, or the user asked to stay off — do not
@@ -774,9 +942,7 @@ fn ble_awake_recently(ble_awake: Option<(Instant, bool)>, now: Instant, window: 
     }
 }
 
-/// Whether a BLE appearance should trigger an automatic connect. The whole point
-/// of the smart switch is that this is FALSE while the PC is silent — we never
-/// steal the AirPods from the phone just because they walked into range.
+/// The non-experimental BLE path always requires local playback.
 fn should_ble_auto_connect(
     pc_playing: bool,
     connected: bool,
@@ -785,6 +951,91 @@ fn should_ble_auto_connect(
     awake: bool,
 ) -> bool {
     pc_playing && !connected && !connect_requested && !user_disconnected && awake
+}
+
+fn compatible_model(s: &Snapshot, advert: &le::ProximityData) -> bool {
+    !matches!(s.model.as_str(), "A2083" | "A2084") || advert.model_id == 0x200e
+}
+
+// Before the first metadata packet, use the same model hint as the UI.
+// Never insert that hint into the live snapshot as verified metadata.
+fn last_model_hint() -> Option<String> {
+    let text = std::fs::read_to_string(config_path()?.with_file_name("winui-settings.json")).ok()?;
+    let json: serde_json::Value = serde_json::from_str(&text).ok()?;
+    Some(json.get("LastModel")?.as_str()?.to_owned())
+}
+
+// Use identical eligibility checks for immediate and deferred connections.
+// The detector still requires a full open-lid frame or a confirmed case exit.
+fn observe_preconnect(
+    pre: &mut preconnect::Preconnect,
+    now: Instant,
+    s: &Snapshot,
+    advert: &le::ProximityData,
+    silent: bool,
+    pending: bool,
+    manual: bool,
+) -> bool {
+    let eligible = may_preconnect(s, advert, silent, pending, manual);
+    let waiting = matches!(s.bridge_state.as_str(), "starting" | "offline");
+    pre.observe_for_bridge(now, advert, eligible, waiting)
+}
+
+fn may_preconnect(s: &Snapshot, advert: &le::ProximityData, silent: bool, pending: bool, manual: bool) -> bool {
+    s.experimental_routing && s.playback_auto_switch && compatible_model(s, advert)
+        && silent && !s.connected && !pending && !manual
+}
+
+/// True only when BOTH earbuds were confirmed in the case before disconnect —
+/// never when one bud was still worn (`InEar`/`OutOfEar`) while the other sat
+/// in the case (Issue 03).
+fn returned_to_case_on_disconnect(prev_status: [aap::EarStatus; 2], wear: u16) -> bool {
+    let both_in_case = prev_status.iter().all(|s| *s == aap::EarStatus::InCase);
+    let any_out = prev_status
+        .iter()
+        .any(|s| matches!(s, aap::EarStatus::InEar | aap::EarStatus::OutOfEar));
+    both_in_case || (wear == output_route::CASE && !any_out)
+}
+
+// Keep the original mode until the bridge accepts a disconnect. Once it
+// does, the newest setting owns the one outstanding reconnect, even if the
+// receiver has already observed the link loss.
+#[derive(Default)]
+struct CodecSwitch {
+    original: Option<bool>,
+    restoring: bool,
+}
+
+impl CodecSwitch {
+    fn queue(&mut self, previous: bool, connected: bool) {
+        if connected && !self.restoring {
+            self.original.get_or_insert(previous);
+        }
+    }
+
+    fn needs_disconnect(&self, enabled: bool) -> bool {
+        !self.restoring && self.original.is_some_and(|mode| mode != enabled)
+    }
+
+    fn finish_write(&mut self, disconnected: bool) {
+        self.original = None;
+        self.restoring |= disconnected;
+    }
+}
+
+/// Guard for the delayed low-latency codec-switch reconnect: only proceed if
+/// no newer toggle, disconnect, or connect superseded `my_gen` (Issue 06).
+fn should_run_codec_reconnect(
+    my_gen: u64,
+    current_gen: u64,
+    user_disconnected: bool,
+    connect_requested: bool,
+) -> bool {
+    my_gen == current_gen && !user_disconnected && connect_requested
+}
+
+fn mac_connected_if_valid(mac: u64) -> bool {
+    mac != 0 && bt::is_connected(mac)
 }
 
 /// Idempotently join the process MTA on the calling thread. BLE advertisement
@@ -871,8 +1122,18 @@ fn host_tier(ctx: &Ctx) -> Tier {
 /// Ask the OS to connect/disconnect the audio, off-thread (the call blocks for
 /// seconds) and serialized, so a stale request can never undo a newer one.
 fn audio_request(mac: u64, connect: bool, why: &'static str) {
+    audio_request_on_result(mac, connect, why, |_| {});
+}
+
+fn audio_request_on_result(
+    mac: u64,
+    connect: bool,
+    why: &'static str,
+    on_result: impl FnOnce(bool) + Send + 'static,
+) {
     let verb = if connect { "connect" } else { "disconnect" };
-    thread::spawn(move || match bt::request_audio(mac, connect) {
+    let request = bt::queue_audio(mac, connect);
+    thread::spawn(move || match request() {
         // Always log the Win32 codes, not just the bool. Every one of these has
         // been logging `= false` with no way to tell why: 0 = ERROR_SUCCESS,
         // 5 = access denied (needs elevation), 1168 = not found, 1167 = device
@@ -883,6 +1144,7 @@ fn audio_request(mac: u64, connect: bool, why: &'static str) {
             log(&format!(
                 "bt: {why} {verb} audio = {ok} (AudioSink={a} Handsfree={b}) ks_oneshot: {ks}"
             ));
+            on_result(ok);
         }
         None => log(&format!("bt: {why} {verb} audio superseded by a newer request — skipped")),
     });
@@ -890,7 +1152,7 @@ fn audio_request(mac: u64, connect: bool, why: &'static str) {
 
 /// Ask `AirPodsBridgeService` to issue a real HCI_Disconnect (`0x0406`, reason `0x13`)
 /// on the AirPods' classic Bluetooth ACL handle, off-thread so pipe I/O never stalls
-/// the 500 ms poller or command reader.
+/// the playback poller or command reader.
 fn disconnect_acl_via_bridge(ctx: &Ctx, why: &'static str) {
     let bridge = ctx.bridge.clone();
     let mac = ctx.mac;
@@ -1307,17 +1569,123 @@ fn apply_command(ctx: &Ctx, cmd: Command) {
         }
         Command::SetPlaybackAutoSwitch { enabled } => {
             ctx.playback_auto_switch.store(enabled, Ordering::Relaxed);
+            if !enabled { ctx.preconnect.lock().unwrap().clear_unavailable(); }
             save_playback_auto_switch(enabled);
             ctx.state.lock().unwrap().playback_auto_switch = enabled;
             log(&format!("cmd: playback-auto-switch = {enabled}"));
             ctx.push_state();
         }
-        Command::SetIdleRelease { enabled } => {
-            ctx.idle_release_enabled.store(enabled, Ordering::Relaxed);
-            save_idle_release(enabled);
-            ctx.state.lock().unwrap().idle_release_enabled = enabled;
-            log(&format!("cmd: idle-release = {enabled}"));
+        Command::SetExperimentalRouting { enabled } => {
+            let mut slot = ctx.routing.lock().unwrap();
+            let result = match (enabled, slot.as_mut()) {
+                (true, None) => smart_routing::Router::new().map(|mut r| {
+                    if ctx.state.lock().unwrap().connected {
+                        if let Some(drv) = ctx.driver_cell.lock().unwrap().clone() {
+                            r.open(&drv, false);
+                        }
+                    }
+                    *slot = Some(r);
+                }),
+                (false, Some(r)) => r.registration.remove().map(|_| *slot = None),
+                _ => Ok(()),
+            };
+            if let Err(e) = result {
+                log(&format!("routing: SDP change failed: {e}"));
+                ctx.overlay("Bluetooth routing change failed. See daemon.log");
+            } else {
+                update_config_json(|obj| {
+                    obj.insert("experimental_routing".into(), enabled.into());
+                });
+                ctx.state.lock().unwrap().experimental_routing = enabled;
+                if !enabled { ctx.preconnect.lock().unwrap().clear_unavailable(); }
+                log(&format!("routing: SDP enabled={enabled}"));
+            }
+            drop(slot);
+            ctx.sync_routing_control();
             ctx.push_state();
+        }
+        Command::SetEarDetection { enabled } => {
+            ctx.ear_detection_enabled.store(enabled, Ordering::Relaxed);
+            save_ear_detection(enabled);
+            ctx.state.lock().unwrap().ear_detection_enabled = enabled;
+            log(&format!("cmd: ear-detection = {enabled}"));
+            ctx.push_state();
+        }
+        Command::SetLowLatency { enabled } => {
+            let mac = ctx.mac;
+            let (my_gen, changing, linked, changed) = {
+                let mut switch = ctx.codec_switch.lock().unwrap();
+                let my_gen = ctx.low_latency_gen.fetch_add(1, Ordering::SeqCst) + 1;
+                let previous = ctx.low_latency_mode.swap(enabled, Ordering::Relaxed);
+                let mut s = ctx.state.lock().unwrap();
+                s.low_latency_mode = enabled;
+                switch.queue(previous, s.connected && s.bridge_state == "running" && mac != 0);
+                (my_gen, switch.needs_disconnect(enabled) || switch.restoring, s.connected, previous != enabled)
+            };
+            save_low_latency(enabled);
+            ctx.push_state();
+            log(&format!("cmd: low-latency = {enabled} (gen={my_gen}, connected={linked})"));
+            if changing {
+                ctx.overlay(if enabled {
+                    "Low-latency mode (SBC) — reconnecting…"
+                } else {
+                    "High-quality mode (AAC) — reconnecting…"
+                });
+            } else if changed && (linked || mac_connected_if_valid(mac)) {
+                ctx.overlay(if enabled {
+                    "Low-latency mode (SBC) — reconnect to apply"
+                } else {
+                    "High-quality mode (AAC) — reconnect to apply"
+                });
+            }
+            let ctx2 = ctx.clone();
+            thread::spawn(move || {
+                // Coalesce a quick double-toggle before disrupting a live stream.
+                if changing {
+                    thread::sleep(Duration::from_millis(200));
+                }
+                // Serialize mode writes, check generation *after* acquiring the
+                // bridge, and leave the driver and snapshot to the receiver.
+                {
+                    let bridge = ctx2.bridge.lock().unwrap();
+                    // A manual action cancels reconnecting, but the bridge
+                    // must still receive the latest persisted preference.
+                    if ctx2.low_latency_mode.load(Ordering::Acquire) != enabled {
+                        return;
+                    }
+                    let sent = bridge.as_ref().is_some_and(|svc| svc.set_low_latency(enabled));
+                    log(&format!("bridge: set_low_latency({enabled}) = {sent}"));
+                    let mut switch = ctx2.codec_switch.lock().unwrap();
+                    if ctx2.low_latency_gen.load(Ordering::SeqCst) != my_gen {
+                        return;
+                    }
+                    let disconnect = sent && switch.needs_disconnect(enabled)
+                        && ctx2.connect_requested.load(Ordering::Acquire)
+                        && !ctx2.user_disconnected.load(Ordering::Acquire)
+                        && ctx2.state.lock().unwrap().connected;
+                    let disc = disconnect && bridge.as_ref().is_some_and(|svc| svc.disconnect_acl(mac));
+                    switch.finish_write(disc);
+                    if disconnect {
+                        log(&format!("bridge: codec-switch HCI ACL disconnect sent = {disc}"));
+                    }
+                    if !switch.restoring {
+                        return;
+                    }
+                }
+                thread::sleep(Duration::from_millis(1500));
+                let mut switch = ctx2.codec_switch.lock().unwrap();
+                if ctx2.low_latency_gen.load(Ordering::SeqCst) != my_gen {
+                    return; // A newer toggle inherits the reconnect.
+                }
+                if std::mem::take(&mut switch.restoring) && should_run_codec_reconnect(
+                    my_gen,
+                    ctx2.low_latency_gen.load(Ordering::SeqCst),
+                    ctx2.user_disconnected.load(Ordering::Acquire),
+                    ctx2.connect_requested.load(Ordering::Acquire),
+                ) {
+                    audio_request(mac, true, "codec-switch");
+                }
+            });
         }
         Command::RetryBridge => {
             // Nudge AirPodsBridge.Service to re-establish its native/AAP link.
@@ -1405,15 +1773,13 @@ fn apply_command(ctx: &Ctx, cmd: Command) {
             }
         }
         Command::Connect => {
+            ctx.cancel_codec_switch();
+            ctx.auto_attempt.lock().unwrap().take();
+            ctx.preconnect.lock().unwrap().clear_unavailable();
             // The user accepted the prompt — let the session start, and ask the OS
             // to (re)connect the audio in case the device was BT-disconnected.
-            // This is a *manual* connect: hold off the 15 s idle auto-release until
-            // it has actually played something (e.g. the user only connected to
-            // change ANC), and forget any pending idle-release protection window.
             ctx.connect_requested.store(true, Ordering::Relaxed);
             ctx.user_disconnected.store(false, Ordering::Relaxed);
-            ctx.manual_connect.store(true, Ordering::Relaxed);
-            *ctx.idle_released_at.lock().unwrap() = None;
             audio_request(ctx.mac, true, "user");
         }
         Command::RebuildAudio => {
@@ -1444,10 +1810,11 @@ fn apply_command(ctx: &Ctx, cmd: Command) {
                 *last = Some(Instant::now());
             }
             log("cmd: repair connection — forcing a clean reconnect");
+            ctx.cancel_codec_switch();
+            ctx.auto_attempt.lock().unwrap().take();
+            ctx.preconnect.lock().unwrap().clear_unavailable();
             ctx.connect_requested.store(true, Ordering::Relaxed);
             ctx.user_disconnected.store(false, Ordering::Relaxed);
-            ctx.manual_connect.store(true, Ordering::Relaxed);
-            *ctx.idle_released_at.lock().unwrap() = None;
             ctx.wants_reconnect.store(true, Ordering::Relaxed);
             audio_request(ctx.mac, true, "repair");
         }
@@ -1455,9 +1822,14 @@ fn apply_command(ctx: &Ctx, cmd: Command) {
             // Real disconnect: drop the control session AND ask the OS to
             // disconnect the audio (toggle the A2DP/HFP services off). Never
             // auto-reconnect on our own (a prompt is required).
+            ctx.cancel_codec_switch();
+            ctx.user_disconnected.store(true, Ordering::Release);
+            ctx.auto_attempt.lock().unwrap().take();
+            ctx.preconnect.lock().unwrap().clear_unavailable();
             ctx.connect_requested.store(false, Ordering::Relaxed);
-            ctx.user_disconnected.store(true, Ordering::Relaxed);
-            ctx.manual_connect.store(false, Ordering::Relaxed);
+            // The scanner was stopped during playback. That gap does not
+            // count as an absence after the user chose to disconnect.
+            *ctx.ble_awake.lock().unwrap() = Some((Instant::now(), false));
             ctx.hr_db.end_session();
             ctx.state.lock().unwrap().connected = false;
             *ctx.driver_cell.lock().unwrap() = None;
@@ -1571,12 +1943,13 @@ fn run_receiver(ctx: Ctx) {
     // Hosts the AirPods report themselves connected to (AAP 0x2E), and our own
     // radio address so we can tell ourselves apart from the phone.
     let mut last_devices: Vec<(u64, [u8; 2])> = Vec::new();
-    let local_radios = bt::local_radio_addresses();
+    let mut local_radios = bt::local_radio_addresses();
     log(&format!(
         "bt: local radio(s): {}",
         local_radios.iter().map(|a| format!("{a:012x}")).collect::<Vec<_>>().join(", ")
     ));
-    let mut last_case_present: Option<bool> = None;
+    let mut last_saved_case = None;
+    let mut last_case_refresh = None::<Instant>;
     let mut pending_card = false;
     // Consecutive failures to reach the AirPods. After a few (they're on the
     // iPhone / gone), we give up so we DON'T keep stealing them back — reset the
@@ -1593,7 +1966,39 @@ fn run_receiver(ctx: Ctx) {
     let mut open_fails = 0u32;
     let give_up = |ctx: &Ctx, fails: &mut u32| {
         *fails += 1;
-        if *fails >= 12 {
+        // A silent attempt must not block a later playback request for the
+        // whole normal retry window. Only drop the pending intent, never the link.
+        let mut pending = ctx.auto_attempt.lock().unwrap();
+        let now = Instant::now();
+        if pending.is_some_and(|a| a.expired(now) || a.saw_link) && !bt::is_connected(mac) {
+            let attempt = pending.take().unwrap();
+            let passive = attempt.passive;
+            *fails = 0;
+            let exit = passive && ctx.preconnect.lock().unwrap().failed(now);
+            let nearby = ble_awake_recently(*ctx.ble_awake.lock().unwrap(), now, Duration::from_secs(15));
+            if ctx.connect_requested.load(Ordering::Relaxed)
+                && !ctx.user_disconnected.load(Ordering::Acquire)
+                && ctx.playback_auto_switch.load(Ordering::Relaxed)
+                && ctx.state.lock().unwrap().experimental_routing
+            {
+                if let Some(next) = attempt.retry(now, nearby, volume::any_render_audible(), exit) {
+                    if passive {
+                        ctx.preconnect.lock().unwrap().consume_retry();
+                    }
+                    *pending = Some(next);
+                    log(&format!("routing: one automatic retry before handshake (short_link={} case_exit={exit})", attempt.saw_link));
+                    audio_request(ctx.mac, true, "initial-link-retry");
+                    return;
+                }
+            }
+            ctx.connect_requested.store(false, Ordering::Relaxed);
+            log(if passive {
+                "routing: preconnect timed out, playback fallback armed"
+            } else {
+                "routing: playback connection timed out, case exit detection available"
+            });
+        } else if *fails >= 25 {
+            pending.take();
             *fails = 0;
             ctx.connect_requested.store(false, Ordering::Relaxed);
             log("run_receiver: gave up reaching AirPods — releasing");
@@ -1619,30 +2024,16 @@ fn run_receiver(ctx: Ctx) {
         // a loss, so `user_disconnected` holds us off until Connect/Repair.
         if !ctx.connect_requested.load(Ordering::Relaxed) {
             if !ctx.user_disconnected.load(Ordering::Relaxed)
-                && resume_poll.elapsed() >= Duration::from_secs(5)
+                && resume_poll.elapsed() >= Duration::from_secs(1)
             {
                 resume_poll = Instant::now();
-                // Right after an idle release Windows keeps reporting "connected"
-                // for a second or two while it tears the ACL down. Resuming then
-                // re-opens the AAP channel and fights the teardown, which is the
-                // exact opposite of letting the phone take over. Skip the passive
-                // resume inside the protection window; the 15 s idle timer re-fires
-                // if the PC really stays silent.
-                let released_recently = ctx
-                    .idle_released_at
-                    .lock()
-                    .unwrap()
-                    .is_some_and(|t| t.elapsed() < Duration::from_secs(8));
-                if !released_recently && bt::is_connected(mac) {
+                if bt::is_connected(mac) {
                     log("run_receiver: Windows has the AirPods again — resuming the session");
-                    // Passive return: not a manual request. If the PC stays silent
-                    // the idle timer releases it again (and the phone can grab it).
-                    ctx.manual_connect.store(false, Ordering::Relaxed);
                     ctx.connect_requested.store(true, Ordering::Relaxed);
                     continue;
                 }
             }
-            thread::sleep(Duration::from_millis(500));
+            thread::sleep(PLAYBACK_POLL);
             continue;
         }
         let driver = match driver::Driver::open() {
@@ -1681,7 +2072,9 @@ fn run_receiver(ctx: Ctx) {
             ctx.state.lock().unwrap().connected = false;
             ctx.push_state();
             give_up(&ctx, &mut reach_fails);
-            thread::sleep(Duration::from_millis(1500));
+            // Stay responsive until the automatic page finishes or times out.
+            let quick = reach_fails < 16 || ctx.auto_attempt.lock().unwrap().is_some();
+            thread::sleep(Duration::from_millis(if quick { 250 } else { 1500 }));
             continue;
         }
         reach_fails = 0; // reached them — reset the give-up counter
@@ -1721,6 +2114,17 @@ fn run_receiver(ctx: Ctx) {
             Ok(n) => log(&format!("run_receiver: REQUEST_NOTIFS sent — {n} bytes")),
             Err(e) => log(&format!("run_receiver: REQUEST_NOTIFS send FAILED — {e}")),
         }
+        local_radios = bt::local_radio_addresses();
+        last_devices.clear();
+        let preconnected = ctx.auto_attempt.lock().unwrap().take()
+            .filter(|a| a.passive).map(|a| a.started);
+        ctx.preconnect.lock().unwrap().clear_unavailable();
+        if let Some(router) = ctx.routing.lock().unwrap().as_mut() {
+            router.open(&driver, preconnected.is_some());
+        }
+        if let Some(started) = preconnected {
+            log(&format!("routing: preconnect handshake in {} ms", started.elapsed().as_millis()));
+        }
         // Apply persisted Allow-"Off" mode preference (default true) on connect so
         // the AirPods Pro always allow switching to "Off" without manual re-toggling.
         if ctx.state.lock().unwrap().allow_off {
@@ -1731,7 +2135,9 @@ fn run_receiver(ctx: Ctx) {
         }
         {
             let mut st = ctx.state.lock().unwrap();
+            ctx.wear.store(output_route::UNKNOWN, Ordering::Release);
             st.connected = true;
+            st.multipoint.clear();
             st.link_stale = false; // fresh session — whatever was wedged is gone
         }
         pending_card = true;
@@ -1746,12 +2152,16 @@ fn run_receiver(ctx: Ctx) {
             // the audio focus back — stealing it from the phone exactly when we
             // should be letting the phone take over. Consume the flag either way so
             // it cannot linger and fire later.
-            if host_tier(&ctx).defends_audio() {
+            if preconnected.is_none() && !ctx.routing_peer() && host_tier(&ctx).defends_audio() {
                 let mac2 = mac;
+                let pending = ctx.clone();
                 thread::spawn(move || {
                     // Let the reconnect settle before touching the services, or the
                     // disable lands mid-setup and the rebuild has to happen twice.
                     thread::sleep(Duration::from_millis(1_500));
+                    if pending.routing_peer() || !pending.connect_requested.load(Ordering::Relaxed) {
+                        return;
+                    }
                     log("audio: rebuilding the route after regaining the AirPods");
                     force_audio_rebuild(mac2);
                 });
@@ -1817,7 +2227,24 @@ fn run_receiver(ctx: Ctx) {
         let mut status_fails = 0u32;
         let mut low_warned = false; // low-battery overlay fired (hysteresis)
         let mut case_low_warned = false; // case low-battery overlay fired
+        let mut case_zero = case_battery::ZeroGuard::default();
+        let mut accept_case = |b: &aap::Battery, at: u64| {
+            if let Some(level) = b.case {
+                if !last_saved_case.is_some_and(|(pct, t)| pct == level && at.saturating_sub(t) < 60) {
+                    save_case_battery(mac, level, at);
+                    last_saved_case = Some((level, at));
+                    log(&format!("battery: direct case={level}% charging={}", b.case_charging));
+                }
+                if level <= 15 && !case_low_warned {
+                    ctx.overlay(&format!("Case battery low — {level}%"));
+                    case_low_warned = true;
+                } else if level > 20 {
+                    case_low_warned = false;
+                }
+            }
+        };
         // Per-bud ear status, to notify on the transition into the case.
+        let mut wear = wear_route::WearRoute::default();
         let mut prev_status = [aap::EarStatus::Disconnected; 2];
         // HR diagnostics (logged every ~3s while monitoring).
         let mut hr_last_log = Instant::now();
@@ -1976,6 +2403,24 @@ fn run_receiver(ctx: Ctx) {
                         mic_announced = false; // mic released — next session re-announces
                         mic_stats = MicStats::default();
                     }
+                    if matches!(data.get(4), Some(0x0e | 0x2e)) {
+                        let mut routing = ctx.routing.lock().unwrap();
+                        if let Some(router) = routing.as_mut() {
+                            let now = Instant::now();
+                            let list = if data[4] == 0x0e {
+                                router.session.source(data, now);
+                                router.session.priority(now, true)
+                            } else {
+                                router.session.hosts(data, &local_radios, now)
+                            };
+                            if let Some(packet) = list {
+                                smart_routing::send(&driver, &packet, "priority list");
+                            }
+                            if router.session.remote() {
+                                we_paused = false;
+                            }
+                        }
+                    }
                     // Multipoint: the AirPods' own list of connected hosts. This is
                     // the earliest warning we get — in the 2026-08-31 capture the
                     // phone appeared here 3.2 s before Windows dropped us, and it is
@@ -2018,9 +2463,12 @@ fn run_receiver(ctx: Ctx) {
                             data.len()
                         ));
                     }
-                    if let Some(b) = aap::parse_battery(data) {
+                    if let Some(mut b) = aap::parse_battery(data) {
+                        ctx.set_wear(wear.charging(b.left.map(|_| b.left_charging), b.right.map(|_| b.right_charging)));
+                        case_zero.filter(&mut b, Instant::now());
                         ctx.cache_replay(0, data); // replay to a newly-attached app
-                        let (batt_text, present, changed_batt) = {
+                        let at = case_battery::now();
+                        let (batt_text, changed_batt) = {
                             let mut s = ctx.state.lock().unwrap();
                             let old = (s.battery.left, s.battery.right, s.battery.case);
                             if b.left.is_some() {
@@ -2031,25 +2479,15 @@ fn run_receiver(ctx: Ctx) {
                                 s.battery.right = b.right;
                                 s.battery.right_charging = b.right_charging;
                             }
-                            if b.case.is_some() {
-                                let changed_case = s.battery.case != b.case
-                                    || s.battery.case_charging != b.case_charging;
-                                s.battery.case = b.case;
-                                s.battery.case_charging = b.case_charging;
-                                if changed_case {
-                                    if let Some(pct) = b.case {
-                                        save_case_battery(pct, b.case_charging);
-                                    }
-                                }
-                            }
+                            ctx.case_meter.lock().unwrap().direct(&mut s.battery, &b, at);
                             if b.headphone.is_some() {
                                 s.battery.headphone = b.headphone;
                                 s.battery.headphone_charging = b.headphone_charging;
                             }
-                            let present = s.battery.case.is_some();
                             let new = (s.battery.left, s.battery.right, s.battery.case);
-                            (battery_text(&s.battery, s.connected), present, old != new)
+                            (battery_text(&s.battery, s.connected), old != new)
                         };
+                        accept_case(&b, at);
                         if changed_batt {
                             // Brief 0x04 battery diagnostic (only when a level moved).
                             let s = ctx.state.lock().unwrap();
@@ -2057,21 +2495,17 @@ fn run_receiver(ctx: Ctx) {
                                 "battery: 0x04 left={} right={} case={} (charging L={} R={} C={})",
                                 fmt_pct(s.battery.left),
                                 fmt_pct(s.battery.right),
-                                fmt_pct(s.battery.case),
+                                fmt_pct(b.case),
                                 s.battery.left_charging,
                                 s.battery.right_charging,
-                                s.battery.case_charging,
+                                b.case_charging,
                             ));
                         }
                         ctx.push_state();
                         if pending_card {
                             ctx.overlay(&format!("Connected  ·  {batt_text}"));
                             pending_card = false;
-                        } else if last_case_present.is_some_and(|prev| prev != present) {
-                            let ev = if present { "Case opened" } else { "Case closed" };
-                            ctx.overlay(&format!("{ev}  ·  {batt_text}"));
                         }
-                        last_case_present = Some(present);
                         // Low-battery notification: warn once when either bud
                         // falls to <=20%, re-arm only after it recovers above 25%
                         // (hysteresis so it doesn't spam around the threshold).
@@ -2085,15 +2519,6 @@ fn run_receiver(ctx: Ctx) {
                                 low_warned = true;
                             } else if min > 25 {
                                 low_warned = false;
-                            }
-                        }
-                        // Case low battery (separate, quieter threshold).
-                        if let Some(cl) = { ctx.state.lock().unwrap().battery.case } {
-                            if cl <= 15 && !case_low_warned {
-                                ctx.overlay(&format!("Case battery low — {cl}%"));
-                                case_low_warned = true;
-                            } else if cl > 20 {
-                                case_low_warned = false;
                             }
                         }
                     }
@@ -2182,11 +2607,23 @@ fn run_receiver(ctx: Ctx) {
                         // unlike the battery packet) and comes over AAP — so this
                         // is reliable with no BLE, hence no audio static.
                         let now = [primary, secondary];
+                        if now != prev_status {
+                            log(&format!("output: ears {now:?}"));
+                        }
+                        ctx.set_wear(wear.ears(now));
                         for i in 0..2 {
                             if now[i] == aap::EarStatus::InCase
                                 && prev_status[i] != aap::EarStatus::InCase
                             {
                                 ctx.overlay("AirPod in case");
+                                // Request fresh notifications on a physical case event.
+                                // Never restart audio or poll continuously for a closed case.
+                                if last_case_refresh.is_none_or(|t| t.elapsed() >= Duration::from_secs(10)) {
+                                    last_case_refresh = Some(Instant::now());
+                                    if driver.send(&aap::REQUEST_NOTIFS).is_ok() {
+                                        log("battery: requested notifications after earbud entered case");
+                                    }
+                                }
                                 break; // one overlay even if both go in at once
                             }
                         }
@@ -2199,19 +2636,24 @@ fn run_receiver(ctx: Ctx) {
                             if secondary.is_transitional() { prev_ear[1] } else { secondary.in_ear() },
                         ];
                         if new_ear != prev_ear {
-                            let all_in = new_ear[0] && new_ear[1];
-                            let was_wearing = prev_ear[0] || prev_ear[1];
-                            if all_in {
-                                // both back in the ears → resume what we paused
-                                if we_paused {
-                                    media::play();
-                                    we_paused = false;
+                            if ctx.ear_detection_enabled.load(Ordering::Relaxed)
+                                && !ctx.routing.lock().unwrap().as_ref().is_some_and(|r| r.session.remote()) {
+                                let all_in = new_ear[0] && new_ear[1];
+                                let was_wearing = prev_ear[0] || prev_ear[1];
+                                if all_in {
+                                    // both back in the ears → resume what we paused
+                                    if we_paused {
+                                        media::play();
+                                        we_paused = false;
+                                    }
+                                } else if was_wearing && media::is_playing() {
+                                    // a bud was just removed (Apple-style: pause on a
+                                    // single removal, not only when both are out)
+                                    media::pause();
+                                    we_paused = true;
                                 }
-                            } else if was_wearing && media::is_playing() {
-                                // a bud was just removed (Apple-style: pause on a
-                                // single removal, not only when both are out)
-                                media::pause();
-                                we_paused = true;
+                            } else {
+                                we_paused = false;
                             }
                             prev_ear = new_ear;
                         }
@@ -2237,9 +2679,24 @@ fn run_receiver(ctx: Ctx) {
                     mic_announced = false;
                 }
             }
+            if let Some(zero) = case_zero.ready(Instant::now()) {
+                let at = case_battery::now();
+                {
+                    let mut s = ctx.state.lock().unwrap();
+                    ctx.case_meter.lock().unwrap().direct(&mut s.battery, &zero, at);
+                }
+                accept_case(&zero, at);
+                ctx.push_state();
+            }
             // Did the outstanding probe get its ACK? Any inbound AAP packet counts:
             // we are asking whether the channel carries traffic at all, not which
             // reply came back.
+            let sharing = ctx.routing_peer();
+            if sharing {
+                // A quiet shared AAP channel is not evidence of a broken audio route.
+                probe_pending = None;
+                probe_misses = 0;
+            }
             if let Some((sent_at, baseline)) = probe_pending {
                 if last_data > baseline {
                     probe_pending = None;
@@ -2251,7 +2708,7 @@ fn run_receiver(ctx: Ctx) {
                     probe_pending = None;
                     probe_misses += 1;
                     log(&format!("keepalive: NO answer in 5s (miss {probe_misses}/2)"));
-                    if probe_misses >= 2 {
+                    if probe_misses >= 2 && (ctx.mic_on.load(Ordering::Relaxed) || volume::any_render_audible()) {
                         probe_misses = 0;
                         // Two unanswered probes while audio should be playing: the
                         // buds are not listening to us, however healthy Windows
@@ -2264,11 +2721,11 @@ fn run_receiver(ctx: Ctx) {
                 }
             }
             // Send the next probe, but only while this host is actually playing.
-            if probe_pending.is_none() && keepalive.elapsed() >= Duration::from_secs(30) {
+            if !sharing && probe_pending.is_none() && keepalive.elapsed() >= Duration::from_secs(30) {
                 keepalive = Instant::now();
                 let mode = ctx.state.lock().unwrap().anc;
                 if mode != 0
-                    && (ctx.mic_on.load(Ordering::Relaxed) || volume::any_render_active())
+                    && (ctx.mic_on.load(Ordering::Relaxed) || volume::any_render_audible())
                 {
                     let baseline = last_data;
                     if driver.send(&aap::anc_command(mode)).is_ok() {
@@ -2388,6 +2845,18 @@ fn run_receiver(ctx: Ctx) {
                         status_fails >= 3
                     };
                     if release {
+                        // BLE scanning is suspended while connected. On a short
+                        // listening session we may never see the closed case
+                        // advert. Re-arm from the paired earbuds' report only
+                        // when BOTH buds were confirmed in the case (Issue 03).
+                        let returned_to_case = returned_to_case_on_disconnect(
+                            prev_status,
+                            ctx.wear.load(Ordering::Acquire),
+                        );
+                        if returned_to_case {
+                            *ctx.preconnect.lock().unwrap() = preconnect::Preconnect::default();
+                            *ctx.ble_awake.lock().unwrap() = Some((Instant::now(), false));
+                        }
                         // Which tier did we hold when the link went? That decides
                         // whether the loss was legitimate under Apple's order (see
                         // `Tier`) or a tier-3 event on another device jumping the
@@ -2413,15 +2882,25 @@ fn run_receiver(ctx: Ctx) {
                         *ctx.driver_cell.lock().unwrap() = None;
                         hr_decoder.reset(); // drop HR carry across the reconnect
                         last_anc = 0;
-                        last_case_present = None;
+                        last_case_refresh = None;
                         // Arm the rebuild regardless of tier. The tier decides
                         // whether it is worth CHASING the buds; it must not decide
                         // whether the audio gets repaired once they are back. Most
                         // of the user's losses happen at tier 3 (they picked up the
                         // phone with nothing playing here), and those were exactly
                         // the ones that never recovered.
-                        ctx.audio_rebuild_pending.store(true, Ordering::Relaxed);
-                        if tier.defends_audio() && !cooling {
+                        let codec_restore = {
+                            let mut switch = ctx.codec_switch.lock().unwrap();
+                            if returned_to_case {
+                                switch.restoring = false;
+                            }
+                            switch.restoring
+                        };
+                        let regular = !codec_restore && !returned_to_case && !ctx.routing_peer();
+                        ctx.audio_rebuild_pending.store(regular, Ordering::Relaxed);
+                        if codec_restore {
+                            log("codec-switch: waiting for the scheduled audio reconnect");
+                        } else if regular && tier.defends_audio() && !cooling {
                             // We were playing or on a call: a notification on the
                             // phone doesn't outrank that. Keep `connect_requested`
                             // set so the AAP session re-opens as soon as the audio
@@ -2440,7 +2919,7 @@ fn run_receiver(ctx: Ctx) {
                 }
             }
         }
-        thread::sleep(Duration::from_secs(2));
+        thread::sleep(PLAYBACK_POLL);
     }
 }
 
@@ -2512,40 +2991,25 @@ fn save_stereo_lock(enabled: bool) {
     });
 }
 
-/// Read persisted `(last_case_battery, last_case_charging)` from config.json.
-/// AirPods Pro 1's case has no Bluetooth radio of its own, so when both buds
-/// are out of the closed case, AAP 0x04 omits the case level. Persisting the
-/// last known reading keeps the UI from showing `—` after a restart until the
-/// case is opened again.
-fn load_case_battery() -> (Option<u8>, bool) {
-    let Some(path) = config_path() else {
-        return (None, false);
-    };
-    let Ok(text) = std::fs::read_to_string(&path) else {
-        return (None, false);
-    };
-    let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else {
-        return (None, false);
-    };
-    let pct = v
-        .get("last_case_battery")
-        .and_then(|n| n.as_u64())
-        .filter(|&n| n <= 100)
-        .map(|n| n as u8);
-    let chg = v
-        .get("last_case_charging")
-        .and_then(|b| b.as_bool())
-        .unwrap_or(false);
-    (pct, chg)
+/// Only persist reports from the paired AAP channel, never charging flags.
+fn load_case_battery(mac: u64) -> case_battery::Meter {
+    let saved = config_path().and_then(|path| std::fs::read_to_string(path).ok())
+        .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+        .unwrap_or_default();
+    if saved["last_case_device"].as_u64().is_some_and(|id| id != mac) {
+        return case_battery::Meter::default();
+    }
+    let level = saved["last_case_battery"].as_u64().filter(|&n| n <= 100).map(|n| n as u8);
+    let at = saved["last_case_updated_at"].as_u64().filter(|&t| t > 0 && t <= case_battery::now());
+    case_battery::Meter::new(level, at)
 }
 
-fn save_case_battery(pct: u8, charging: bool) {
-    if pct > 100 {
-        return;
-    }
+fn save_case_battery(mac: u64, pct: u8, at: u64) {
     update_config_json(|obj| {
-        obj.insert("last_case_battery".into(), serde_json::json!(pct));
-        obj.insert("last_case_charging".into(), serde_json::json!(charging));
+        obj.insert("last_case_battery".into(), pct.into());
+        obj.insert("last_case_updated_at".into(), at.into());
+        obj.insert("last_case_device".into(), mac.into());
+        obj.remove("last_case_charging");
     });
 }
 
@@ -2581,23 +3045,41 @@ fn save_playback_auto_switch(enabled: bool) {
     });
 }
 
-/// Read `idle_release_enabled` from config.json (default `false`).
-fn load_idle_release() -> bool {
+/// Read the persisted ear-detection preference.
+fn load_ear_detection() -> bool {
+    let Some(path) = config_path() else { return true };
+    let Ok(text) = std::fs::read_to_string(&path) else { return true };
+    serde_json::from_str::<serde_json::Value>(&text)
+        .ok()
+        .and_then(|v| v.get("ear_detection_enabled").and_then(|b| b.as_bool()))
+        .unwrap_or(true)
+}
+
+fn save_ear_detection(enabled: bool) {
+    update_config_json(|obj| {
+        obj.insert("ear_detection_enabled".into(), serde_json::json!(enabled));
+    });
+}
+
+/// Read `low_latency_mode` from config.json (default `false`).
+fn load_low_latency() -> bool {
     let Some(path) = config_path() else { return false };
     let Ok(text) = std::fs::read_to_string(&path) else { return false };
     serde_json::from_str::<serde_json::Value>(&text)
         .ok()
-        .and_then(|v| v.get("idle_release_enabled").and_then(|b| b.as_bool()))
+        .and_then(|v| v.get("low_latency_mode").and_then(|b| b.as_bool()))
         .unwrap_or(false)
 }
 
-fn save_idle_release(enabled: bool) {
+fn save_low_latency(enabled: bool) {
     update_config_json(|obj| {
-        obj.insert("idle_release_enabled".into(), serde_json::json!(enabled));
+        obj.insert("low_latency_mode".into(), serde_json::json!(enabled));
     });
 }
 
 fn update_config_json(mutate: impl FnOnce(&mut serde_json::Map<String, serde_json::Value>)) {
+    static WRITER: Mutex<()> = Mutex::new(());
+    let _guard = WRITER.lock().unwrap();
     let Some(path) = config_path() else { return };
     if let Some(dir) = path.parent() {
         let _ = std::fs::create_dir_all(dir);
@@ -2643,13 +3125,28 @@ fn main() {
     let pipe = Arc::new(micpipe::MicPipeCell::new());
     log(&format!("mic pipe opened: {}", pipe.is_open()));
     log(&format!("mic driver: {}", micpipe::driver_kind()));
-    let (saved_case, saved_case_charging) = load_case_battery();
+    let case_meter = load_case_battery(mac);
+    let mut battery = ipc::Battery::default();
+    case_meter.restore(&mut battery);
     let allow_off = load_allow_off();
     let playback_auto_switch = load_playback_auto_switch();
-    let idle_release_enabled = load_idle_release();
+    let routing = config_path()
+        .and_then(|p| std::fs::read_to_string(p).ok())
+        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+        .filter(|config| config["experimental_routing"] == true)
+        .and_then(|_| match smart_routing::Router::new() {
+            Ok(r) => Some(r),
+            Err(e) => {
+                log(&format!("routing: SDP unavailable at startup, using normal mode: {e}"));
+                None
+            }
+        });
+    let ear_detection_enabled = load_ear_detection();
+    let low_latency_mode = load_low_latency();
     log(&format!("allow-off: {allow_off}"));
     log(&format!("playback-auto-switch: {playback_auto_switch}"));
-    log(&format!("idle-release: {idle_release_enabled}"));
+    log(&format!("ear-detection: {ear_detection_enabled}"));
+    log(&format!("low-latency: {low_latency_mode}"));
     let ctx = Ctx {
         state: Arc::new(Mutex::new(Snapshot {
             dev_name: dev_name.clone(),
@@ -2658,13 +3155,11 @@ fn main() {
             bridge_state: "offline".to_string(),
             stereo_lock,
             playback_auto_switch,
-            idle_release_enabled,
+            experimental_routing: routing.is_some(),
+            ear_detection_enabled,
+            low_latency_mode,
             allow_off,
-            battery: ipc::Battery {
-                case: saved_case,
-                case_charging: saved_case_charging,
-                ..Default::default()
-            },
+            battery,
             ..Default::default()
         })),
         clients: Arc::new(Mutex::new(Vec::new())),
@@ -2688,14 +3183,20 @@ fn main() {
         audio_rebuild_pending: Arc::new(AtomicBool::new(false)),
         user_disconnected: Arc::new(AtomicBool::new(false)),
         ble_awake: Arc::new(Mutex::new(None)),
-        manual_connect: Arc::new(AtomicBool::new(false)),
-        idle_released_at: Arc::new(Mutex::new(None)),
+        auto_attempt: Arc::new(Mutex::new(None)),
+        preconnect: Arc::new(Mutex::new(preconnect::Preconnect::default())),
+        wear: Arc::new(AtomicU16::new(output_route::UNKNOWN)),
+        case_meter: Arc::new(Mutex::new(case_meter)),
         last_reclaim: Arc::new(Mutex::new(None)),
         last_repair: Arc::new(Mutex::new(None)),
         dev_name: Arc::new(Mutex::new(dev_name.clone())),
         stereo_lock: Arc::new(AtomicBool::new(stereo_lock)),
         playback_auto_switch: Arc::new(AtomicBool::new(playback_auto_switch)),
-        idle_release_enabled: Arc::new(AtomicBool::new(idle_release_enabled)),
+        routing: Arc::new(Mutex::new(routing)),
+        ear_detection_enabled: Arc::new(AtomicBool::new(ear_detection_enabled)),
+        low_latency_mode: Arc::new(AtomicBool::new(low_latency_mode)),
+        low_latency_gen: Arc::new(AtomicU64::new(0)),
+        codec_switch: Arc::default(),
         bridge: Arc::new(Mutex::new(None)),
         mac,
     };
@@ -2712,8 +3213,24 @@ fn main() {
                 s.bridge_detail = detail;
             }
             c.push_state();
+            // Sync low-latency mode to the bridge whenever it comes online so a
+            // service restart always picks up the user's persisted preference,
+            // and trigger at most one recovery preconnect if an earlier wake
+            // attempt failed before the BT audio endpoint was ready (Issue 01).
+            if state == 1 {
+                c.sync_routing_control();
+                let bridge = c.bridge.clone();
+                let c_rec = c.clone();
+                thread::spawn(move || {
+                    if let Some(svc) = bridge.lock().unwrap().as_ref() {
+                        let _ = svc.set_low_latency(c_rec.low_latency_mode.load(Ordering::Relaxed));
+                    }
+                    c_rec.on_bridge_running();
+                });
+            }
         });
         *slot.lock().unwrap() = Some(svc);
+        ctx.sync_routing_control();
     }
 
     // Name the virtual mic after the connected device (elevated task, no UAC).
@@ -2740,18 +3257,18 @@ fn main() {
         thread::spawn(move || unsafe { l2cap_tx_server(c) });
     }
 
-    // BLE proximity: prompt "connect?" ONCE when the AirPods appear. The watcher
-    // fires on every advertisement (several/sec), so a plain time debounce still
-    // re-asks forever while they sit nearby — spammy, and it ignores a dismissed
-    // prompt. Instead edge-trigger: fire once, then stay quiet until the buds have
-    // been ABSENT (no advertisement for a while — cased or out of range) and return,
-    // which is the natural "ask again on the next case-open" behaviour.
+    // BLE runs only while disconnected. Keep the case-exit debounce separate
+    // from the normal mode's playback-on-arrival latch.
     if mac != 0 {
         let c = ctx.clone();
         let c_scan = ctx.clone();
-        // (connected_this_visit, logged_silent_this_visit, last_advertisement_seen)
-        let prox: Arc<Mutex<(bool, bool, Instant)>> =
-            Arc::new(Mutex::new((false, false, Instant::now())));
+        #[derive(Default)]
+        struct Visit {
+            connected: bool,
+            logged_silent: bool,
+        }
+        let prox = Mutex::new(Visit::default());
+        let pro1_hint = matches!(last_model_hint().as_deref(), Some("A2083" | "A2084"));
         thread::spawn(move || {
             le::watch_nearby(
                 move |advert: le::ProximityData| {
@@ -2759,43 +3276,45 @@ fn main() {
                     // COM is up before the SMTC/WASAPI probes below.
                     ensure_com_on_this_thread();
 
-                    // 1) Case battery from the BLE proximity advert. The exact 1%
-                    //    level comes from AAP 0x04 (which overrides this the moment
-                    //    it arrives); this fills the case level while AAP has none,
-                    //    so the case charge is visible before/without a session.
-                    let mut case_filled = false;
-                    {
+                    // Confirm new estimates even when a previous value is cached.
+                    let updated = {
                         let mut s = c.state.lock().unwrap();
-                        if s.battery.case.is_none() {
-                            if let Some(case) = advert.case {
-                                s.battery.case = Some(case);
-                                s.battery.case_charging = advert.case_charging;
-                                case_filled = true;
-                            }
+                        if s.connected || !compatible_model(&s, &advert)
+                            || (s.model.is_empty() && pro1_hint && advert.model_id != 0x200e)
+                        {
+                            return;
                         }
-                    }
-                    if case_filled {
+                        c.case_meter.lock().unwrap().nearby(&mut s.battery, &advert, case_battery::now())
+                    };
+                    if updated {
+                        log("battery: refreshed case estimate from BLE");
                         c.push_state();
                     }
 
                     let now = Instant::now();
                     let awake = advert.lid_open || !advert.both_in_case;
 
-                    // 2) Record the latest BLE liveness + awake state. The 500 ms
+                    // 2) Record the latest BLE liveness + awake state. The
                     //    playback watcher consults this before paging the buds.
                     let prev_awake = {
                         let mut g = c.ble_awake.lock().unwrap();
-                        let prev = g.map(|(_, a)| a);
-                        *g = Some((now, awake));
-                        prev
+                        g.replace((now, awake))
                     };
 
+                    if awake && !prev_awake.is_some_and(|(last, active)| active
+                        && now.saturating_duration_since(last) < Duration::from_secs(45))
+                    {
+                        log(&format!("output: nearby awake lid_open={} both_in_case={}", advert.lid_open, advert.both_in_case));
+                    }
                     // 3) Probe this host's own playback. Both probes need COM (done
                     //    above). `pc_playing` is the broad "is the PC using audio at
                     //    all" test: real sound, a live SMTC session, or our mic.
                     let mic = c.mic_on.load(Ordering::Relaxed);
                     let audible = volume::any_render_audible();
-                    let smtc = media::is_playing();
+                    // The experimental route only requests a silent connection.
+                    // An idle browser with stale SMTC state must not block it.
+                    let experimental = c.state.lock().unwrap().experimental_routing;
+                    let smtc = !experimental && media::is_playing();
                     let pc_playing = audible || smtc || mic;
                     let pc_silent = !audible && !smtc && !mic;
 
@@ -2805,35 +3324,52 @@ fn main() {
                     // Re-arm so their next appearance can auto-switch again, and (if
                     // they returned awake) forget a previous manual disconnect — an
                     // old "stay off" must not permanently seal every future case-open.
-                    let reappeared = now.duration_since(p.2) > Duration::from_secs(45);
+                    let reappeared = prev_awake.is_some_and(|(last, _)|
+                        now.saturating_duration_since(last) > Duration::from_secs(45));
                     if reappeared {
-                        p.0 = false;
-                        p.1 = false;
+                        p.connected = false;
+                        p.logged_silent = false;
                     }
-                    p.2 = now;
                     if reappeared && awake {
                         c.user_disconnected.store(false, Ordering::Relaxed);
                     }
-                    let connected = c.state.lock().unwrap().connected;
                     let connect_requested = c.connect_requested.load(Ordering::Relaxed);
                     let user_disconnected = c.user_disconnected.load(Ordering::Relaxed);
-
+                    let (connected, experimental, enabled, request) = {
+                        let state = c.state.lock().unwrap();
+                        // Commit the event under the same state lock as the
+                        // bridge transition so running cannot miss a deferred edge.
+                        let request = observe_preconnect(
+                            &mut c.preconnect.lock().unwrap(), now, &state, &advert,
+                            pc_silent, connect_requested, user_disconnected,
+                        );
+                        (state.connected, state.experimental_routing, state.playback_auto_switch, request)
+                    };
+                    if request {
+                        drop(p);
+                        log(&format!("routing: preconnect trigger lid_open={} both_in_case={} has_case={}",
+                            advert.lid_open, advert.both_in_case, advert.case.is_some()));
+                        c.request_auto_connection(true);
+                        return;
+                    }
+                    if !p.logged_silent && pc_silent && experimental && enabled {
+                        log(&format!("routing: proximity both_in_case={} charging_left={} charging_right={}",
+                            advert.both_in_case, advert.left_charging, advert.right_charging));
+                    }
                     if pc_silent {
-                        // KEY BEHAVIOUR: never steal the phone while this PC is
-                        // silent. Log only on the first sighting or a lid-closed →
-                        // lid-open change so a nearby pair does not spam the log.
-                        let lid_opened = awake && prev_awake.map(|a| !a).unwrap_or(true);
-                        if !p.1 || lid_opened {
-                            log("ble: AirPods nearby but this PC is silent — not auto-connecting (won't steal from phone)");
-                            p.1 = true;
+                        let woke = awake && !prev_awake.is_some_and(|(_, a)| a);
+                        if !p.logged_silent || woke {
+                            log(if experimental && enabled {
+                                "ble: PC silent, waiting for lid or case exit"
+                            } else {
+                                "ble: PC silent, playback required for connection"
+                            });
+                            p.logged_silent = true;
                         }
                         return;
                     }
 
-                    // The PC is already playing something audible. Only now is it
-                    // legitimate to pull the AirPods over from the phone (once per visit).
-                    if !p.0
-                        && c.playback_auto_switch.load(Ordering::Relaxed)
+                    if !p.connected && !experimental && enabled
                         && should_ble_auto_connect(
                             pc_playing,
                             connected,
@@ -2842,16 +3378,19 @@ fn main() {
                             awake,
                         )
                     {
-                        p.0 = true; // acted on this visit
+                        p.connected = true;
                         drop(p);
-                        c.manual_connect.store(false, Ordering::Relaxed);
                         c.connect_requested.store(true, Ordering::Relaxed);
                         audio_request(c.mac, true, "ble-playback-auto");
                         log("ble: AirPods nearby while PC is playing → auto-connecting");
                     }
                 },
                 // Only scan while idle (disconnected) — no BLE radio during audio.
-                move || !c_scan.state.lock().unwrap().connected,
+                move || {
+                    let connected = c_scan.state.lock().unwrap().connected;
+                    !connected && c_scan.auto_attempt.lock().unwrap()
+                        .is_none_or(|a| a.needs_scan(Instant::now()))
+                },
             );
         });
     }
@@ -2889,6 +3428,7 @@ fn main() {
             // only on the edge (not while audio keeps playing) and is rate-limited,
             // so a normal listening session sends one packet, not a stream of them.
             let mut was_playing = false;
+            let mut last_sound: Option<Instant> = None;
             let mut last_wake = Instant::now() - Duration::from_secs(60);
             // Rising-edge latch for the auto-switch diagnostic below: was the PC
             // audible while disconnected on the previous tick? Lets us log a
@@ -2896,49 +3436,109 @@ fn main() {
             let mut was_pc_audible_disc = false;
             // Playback-driven smart switch (macOS-like). The counter state lives
             // here; the whole policy is in `SwitchState` so it can be unit-tested.
+            let mut output = output_route::Output::default();
             let mut switch = SwitchState::new();
+            let mut last_volume = Instant::now() - Duration::from_secs(1);
+            let mut paused_player: Option<(Instant, media::Paused)> = None;
             loop {
-                c.sync_volume();
-                let active = volume::any_render_active();
-                if active && !was_playing && last_wake.elapsed() >= Duration::from_secs(3) {
-                    let mode = c.state.lock().unwrap().anc;
-                    if mode != 0 {
-                        if let Some(drv) = c.driver_cell.lock().unwrap().clone() {
-                            let _ = drv.send(&aap::anc_command(mode));
-                            last_wake = Instant::now();
-                            log("audio: playback started — waking the AirPods (re-assert noise mode)");
-                        }
-                    }
-                }
-                was_playing = active;
-
+                let tick_start = Instant::now();
+                let experimental = c.state.lock().unwrap().experimental_routing;
                 // ---- Playback/silence driven auto-switch ----
                 if c.mac != 0 {
-                    let audible = volume::any_render_audible();
-                    let smtc = media::is_playing();
+                    let activity = volume::render_activity();
+                    let audible = activity != volume::RenderActivity::Silent;
                     let mic = c.mic_on.load(Ordering::Relaxed);
-                    // Strict: must be truly making sound / using the mic to seize the
-                    // buds (so a muted tab never steals the phone). Loose: SMTC Playing
-                    // holds the session through brief gaps (video-call gaps / track
-                    // changes) so they are not mis-read as idle.
                     let playing_for_switch = audible || mic;
-                    let holding_playback = audible || smtc || mic;
                     let now = Instant::now();
                     let connected = c.state.lock().unwrap().connected;
+                    if experimental && audible && !was_playing {
+                        log(&format!("routing: PC audible while {} (meter={activity:?})",
+                            if connected { "connected" } else { "disconnected" }));
+                    }
+                    if experimental && !connected && c.connect_requested.load(Ordering::Relaxed) {
+                        // A failed AAP open can span the entire short ACL lifetime.
+                        // Sample independently of the receiver, only during auto-connect.
+                        let attempt = *c.auto_attempt.lock().unwrap();
+                        if let Some(a) = attempt.filter(|a| !a.saw_link && !a.retried) {
+                            if bt::is_connected(c.mac) {
+                                if let Some(current) = c.auto_attempt.lock().unwrap().as_mut() {
+                                    if current.started == a.started { current.saw_link = true; }
+                                }
+                            }
+                        }
+                    }
+                    let wear = c.wear.load(Ordering::Acquire);
+                    let cased = experimental && wear == output_route::CASE;
+                    // An endpoint swap or a meter dropout is not a fresh play.
+                    // Don't send an ANC wake into a stream that just started.
+                    let real_start = wake_after_silence(experimental, last_sound, now);
+                    if audible { last_sound = Some(now); }
+                    if connected && !cased && real_start && audible && !was_playing && !c.routing_peer()
+                        && last_wake.elapsed() >= Duration::from_secs(3) {
+                        let mode = c.state.lock().unwrap().anc;
+                        if mode != 0 {
+                            if let Some(drv) = c.driver_cell.lock().unwrap().clone() {
+                                let _ = drv.send(&aap::anc_command(mode));
+                                last_wake = now;
+                            }
+                        }
+                    }
+                    was_playing = audible;
                     let ble_awake = *c.ble_awake.lock().unwrap();
                     let input = TickInput {
                         connected,
                         connect_requested: c.connect_requested.load(Ordering::Relaxed),
                         user_disconnected: c.user_disconnected.load(Ordering::Relaxed),
-                        manual_connect: c.manual_connect.load(Ordering::Relaxed),
                         playing_for_switch,
-                        holding_playback,
                         playback_auto_switch: c.playback_auto_switch.load(Ordering::Relaxed),
-                        idle_release_enabled: c.idle_release_enabled.load(Ordering::Relaxed),
                         ble_awake,
                         now,
                     };
                     let d = switch.tick(&input);
+                    let (remote, accepted) = c.routing.lock().unwrap().as_mut()
+                        .filter(|_| connected)
+                        .map(|r| (r.session.remote(), r.session.take_local_ack(now)))
+                        .unwrap_or_default();
+                    let enabled = experimental && input.playback_auto_switch && !input.user_disconnected;
+                    if accepted && enabled && audible && !mic && wear == output_route::OUT {
+                        output.local_claim_accepted(now);
+                    }
+                    output.tick(c.mac, connected, wear, enabled, audible, mic || remote, now);
+                    if experimental && connected && input.connect_requested && !input.user_disconnected {
+                        // Do not synchronously query a media player when no action
+                        // depends on it (in the case or continuous local sound).
+                        let smtc = !cased && (!audible || remote) && c.routing_peer() && media::is_playing();
+                        use smart_routing::Action;
+                        let action = c.routing.lock().unwrap().as_mut().map(|router| {
+                            if paused_player.as_ref().is_some_and(|(k, _)| !router.session.holds_player(*k)) {
+                                paused_player = None;
+                            }
+                            if cased {
+                                router.session.in_case()
+                            } else {
+                                router.session.tick(now, audible, smtc, mic, input.playback_auto_switch)
+                            }
+                        });
+                        match action {
+                            Some(Action::Claim) => {
+                                paused_player = None;
+                                if let Some(drv) = c.driver_cell.lock().unwrap().clone() {
+                                    smart_routing::send(&drv, &aap::control_command(6, 1), "PC playback claim");
+                                }
+                            }
+                            Some(Action::Pause(key)) => {
+                                paused_player = media::pause_for_handoff().map(|p| (key, p));
+                                log(&format!("routing: paused player={}", paused_player.is_some()));
+                            }
+                            Some(Action::Resume(key)) => {
+                                let resumed = paused_player.take().is_some_and(|(k, p)| k == key && p.resume());
+                                log(&format!("routing: resumed player={resumed}"));
+                            }
+                            _ => {}
+                        }
+                    } else {
+                        paused_player = None;
+                    }
                     // Rising-edge diagnostic: the PC just became audible while
                     // disconnected, yet no auto-switch fired. Log once per
                     // silence→audible edge so daemon.log shows why nothing happened
@@ -2956,27 +3556,8 @@ fn main() {
                         ));
                     }
                     was_pc_audible_disc = pc_audible_disc;
-                    if d.clear_manual_connect {
-                        c.manual_connect.store(false, Ordering::Relaxed);
-                    }
                     if d.switch_to_pc {
-                        c.connect_requested.store(true, Ordering::Relaxed);
-                        audio_request(c.mac, true, "playback-switch");
-                        log("auto-switch: PC playback detected while AirPods awake nearby → switching to PC");
-                    }
-                    if d.idle_release {
-                        *c.idle_released_at.lock().unwrap() = Some(now);
-                        c.connect_requested.store(false, Ordering::Relaxed);
-                        c.manual_connect.store(false, Ordering::Relaxed);
-                        {
-                            let mut s = c.state.lock().unwrap();
-                            s.connected = false;
-                            s.heart_rate = None;
-                        }
-                        *c.driver_cell.lock().unwrap() = None;
-                        c.push_state();
-                        disconnect_acl_via_bridge(&c, "idle-release");
-                        log("auto-switch: PC silent — sending HCI ACL disconnect via bridge so iPhone can auto-switch");
+                        c.request_auto_connection(false);
                     }
                 }
 
@@ -2991,7 +3572,17 @@ fn main() {
                 if let Some((name, _)) = ready {
                     c.overlay(&format!("Renamed to “{name}”"));
                 }
-                thread::sleep(Duration::from_millis(500));
+                if last_volume.elapsed() >= Duration::from_millis(500) {
+                    let expired = {
+                        let mut s = c.state.lock().unwrap();
+                        let connected = s.connected;
+                        c.case_meter.lock().unwrap().expire(&mut s.battery, connected, case_battery::now())
+                    };
+                    if expired { c.push_state(); }
+                    c.sync_volume();
+                    last_volume = Instant::now();
+                }
+                thread::sleep(PLAYBACK_POLL.saturating_sub(tick_start.elapsed()));
             }
         });
     }
@@ -3020,7 +3611,7 @@ mod tests {
 
     // ---- Playback-driven smart switch: pure-logic coverage -----------------
 
-    const TICK: Duration = Duration::from_millis(500);
+    const TICK: Duration = super::PLAYBACK_POLL;
 
     fn cfg() -> SwitchConfig {
         SwitchConfig::default()
@@ -3032,17 +3623,13 @@ mod tests {
         now: Instant,
         ble: Option<(Instant, bool)>,
         playing_for_switch: bool,
-        holding_playback: bool,
     ) -> TickInput {
         TickInput {
             connected: false,
             connect_requested: false,
             user_disconnected: false,
-            manual_connect: false,
             playing_for_switch,
-            holding_playback,
             playback_auto_switch: true,
-            idle_release_enabled: true,
             ble_awake: ble,
             now,
         }
@@ -3051,27 +3638,148 @@ mod tests {
     /// A connected-tick input.
     fn conn(
         now: Instant,
-        manual_connect: bool,
         playing_for_switch: bool,
-        holding_playback: bool,
     ) -> TickInput {
         TickInput {
             connected: true,
             connect_requested: true,
             user_disconnected: false,
-            manual_connect,
             playing_for_switch,
-            holding_playback,
             playback_auto_switch: true,
-            idle_release_enabled: true,
             ble_awake: None,
             now,
         }
     }
 
-    /// Test 1 — PC silent while the buds are open/nearby must NOT auto-connect.
     #[test]
-    fn silent_pc_ble_nearby_does_not_auto_connect() {
+    fn short_game_connection_can_retry_only_once_and_only_while_nearby() {
+        let t = Instant::now();
+        for passive in [false, true] {
+            let mut a = super::AutoAttempt::new(passive, t);
+            assert!(a.retry(t, true, false, false).is_none());
+            assert!(a.retry(t, true, true, false).is_some());
+            a.saw_link = true;
+            assert!(a.retry(t, false, true, true).is_none());
+            let second = a.retry(t + 2*TICK, true, false, false).unwrap();
+            assert_eq!(second.passive, passive);
+            assert!(!second.saw_link);
+            assert!(second.retry(t + 3*TICK, true, true, true).is_none());
+        }
+    }
+
+    #[test]
+    fn continuous_game_rearms_after_casing_but_not_after_phone_handoff() {
+        let t = Instant::now();
+        let mut switch = SwitchState::new();
+        switch.tick(&conn(t, true));
+        for i in 1..6 {
+            assert!(!switch.tick(&disc(t + TICK*i, Some((t, true)), true)).switch_to_pc);
+        }
+        let closed = t + TICK*6;
+        assert!(!switch.tick(&disc(closed, Some((closed, false)), true)).switch_to_pc);
+        let open = t + TICK*10;
+        assert!(switch.tick(&disc(open, Some((open, true)), true)).switch_to_pc);
+    }
+
+    #[test]
+    fn game_already_audible_connects_when_buds_appear() {
+        let mut state = SwitchState::new();
+        let start = Instant::now();
+        for tick in 0..12 {
+            assert!(!state.tick(&disc(start + TICK*tick, None, true)).switch_to_pc);
+        }
+        let now = start + TICK*12;
+        assert!(state.tick(&disc(now, Some((now, true)), true)).switch_to_pc);
+        assert!(!state.tick(&disc(now + TICK, Some((now, true)), true)).switch_to_pc);
+    }
+
+    #[test]
+    fn failed_automatic_page_cannot_block_case_exit_twelve_seconds_later() {
+        let start = Instant::now();
+        for passive in [false, true] {
+            let attempt = super::AutoAttempt::new(passive, start);
+            assert!(!attempt.expired(start + Duration::from_millis(5200)));
+            assert!(attempt.expired(start + Duration::from_millis(5500)));
+            assert!(attempt.expired(start + Duration::from_secs(12)));
+        }
+    }
+
+    #[test]
+    fn short_meter_gaps_do_not_wake_a_playing_headset() {
+        let t = std::time::Instant::now();
+        assert!(super::wake_after_silence(true, None, t));
+        for ms in [120, 240, 360, 480] {
+            let now = t + std::time::Duration::from_millis(ms);
+            assert!(!super::wake_after_silence(true, Some(t), now));
+            assert!(super::wake_after_silence(false, Some(t), now));
+        }
+        assert!(super::wake_after_silence(true, Some(t), t + std::time::Duration::from_secs(1)));
+    }
+
+    #[test]
+    fn play_page_pauses_scanning_but_lid_retry_keeps_exit_updates() {
+        let t = std::time::Instant::now();
+        let page = super::AutoAttempt::new(false, t);
+        assert!(!page.needs_scan(t));
+        assert!(page.needs_scan(t + std::time::Duration::from_secs(6)));
+        assert!(super::AutoAttempt::new(true, t).needs_scan(t));
+    }
+
+    #[test]
+    fn preconnection_respects_user_intent_and_avoids_duplicate_requests() {
+        let mut state = super::Snapshot {
+            model: "A2084".into(),
+            experimental_routing: true,
+            playback_auto_switch: true,
+            ..Default::default()
+        };
+        let advert = super::le::ProximityData { model_id: 0x200e, ..Default::default() };
+        let can = |s: &super::Snapshot, silent, pending, manual| {
+            super::may_preconnect(s, &advert, silent, pending, manual)
+        };
+        assert!(can(&state, true, false, false));
+        assert!(!can(&state, false, false, false));
+        assert!(!can(&state, true, true, false));
+        assert!(!can(&state, true, false, true));
+        assert!(!super::may_preconnect(&state, &Default::default(), true, false, false));
+        state.connected = true;
+        assert!(!can(&state, true, false, false));
+        state.connected = false;
+        state.experimental_routing = false;
+        assert!(!can(&state, true, false, false));
+        state.experimental_routing = true;
+        state.playback_auto_switch = false;
+        assert!(!can(&state, true, false, false));
+    }
+
+    #[test]
+    fn ble_case_exit_then_playback_fallback_after_failed_preconnect() {
+        let start = Instant::now();
+        let mut data = [0u8; 27];
+        data[..9].copy_from_slice(&[7, 25, 1, 0x0e, 0x20, 0x24, 0x99, 0x36, 0]);
+        let in_case = super::le::parse_proximity(&data).unwrap();
+        let mut detector = super::preconnect::Preconnect::default();
+        assert!(detector.observe(start, &in_case, true));
+        assert!(!detector.observe(start + TICK, &in_case, true));
+        data[5] = 0x20;
+        data[7] = 0x26; // Left bud out, right still charging.
+        let out = super::le::parse_proximity(&data).unwrap();
+        assert!(!detector.observe(start + 2*TICK, &out, false));
+        assert!(!detector.observe(start + 3*TICK, &out, false));
+        assert!(detector.failed(start + Duration::from_millis(5500)));
+        assert!(!detector.failed(start + Duration::from_secs(11)));
+        let mut switch = SwitchState::new();
+        let ble = Some((start + 3*TICK, true));
+        let mut i = disc(start + 4*TICK, ble, true);
+        i.connect_requested = true;
+        assert!(!switch.tick(&i).switch_to_pc);
+        assert!(!switch.tick(&disc(start + Duration::from_secs(12), ble, true)).switch_to_pc);
+        assert!(switch.tick(&disc(start + Duration::from_secs(12) + TICK, ble, true)).switch_to_pc);
+    }
+
+    /// Normal mode still needs local playback.
+    #[test]
+    fn silent_pc_ble_nearby_does_not_auto_connect_in_normal_mode() {
         // The BLE auto-connect gate itself: silent PC ⇒ never connect.
         assert!(
             !should_ble_auto_connect(false, false, false, false, /* awake */ true),
@@ -3083,7 +3791,7 @@ mod tests {
         let mut st = SwitchState::with_config(cfg());
         let mut switches = 0;
         for i in 1..=20u64 {
-            let d = st.tick(&disc(base + TICK * i as u32, ble, false, false));
+            let d = st.tick(&disc(base + TICK * i as u32, ble, false));
             if d.switch_to_pc {
                 switches += 1;
             }
@@ -3099,22 +3807,21 @@ mod tests {
         let mut st = SwitchState::with_config(cfg());
         let mut switches = 0;
         for i in 1..=2u64 {
-            let d = st.tick(&disc(base + TICK * i as u32, ble, true, true));
+            let d = st.tick(&disc(base + TICK * i as u32, ble, true));
             if d.switch_to_pc {
                 switches += 1;
-                assert!(d.clear_manual_connect, "switch must drop the manual-connect guard");
             }
         }
         assert_eq!(switches, 1, "exactly one switch after 2 audible ticks");
         assert!(!st.switch_armed, "must disarm after switching");
         // Continuing the same playback must NOT page the buds again.
         for i in 3..=12u64 {
-            let d = st.tick(&disc(base + TICK * i as u32, ble, true, true));
+            let d = st.tick(&disc(base + TICK * i as u32, ble, true));
             assert!(!d.switch_to_pc, "a disarmed switch must not re-fire mid-playback");
         }
     }
 
-    /// Test 3 — after the PC goes silent (>= 3 s) the switch re-arms and a *new*
+    /// Test 3 — after the PC goes silent the switch re-arms and a *new*
     /// playback is allowed to switch again.
     #[test]
     fn silence_rearms_and_allows_another_switch() {
@@ -3127,7 +3834,7 @@ mod tests {
         let mut first = 0;
         while first == 0 {
             i += 1;
-            let d = st.tick(&disc(base + TICK * i as u32, ble, true, true));
+            let d = st.tick(&disc(base + TICK * i as u32, ble, true));
             if d.switch_to_pc {
                 first += 1;
             }
@@ -3135,25 +3842,25 @@ mod tests {
         assert_eq!(first, 1);
         assert!(!st.switch_armed);
 
-        // 6 silent ticks = 3 s → re-arm.
+        // 6 silent ticks → re-arm.
         for _ in 0..6 {
             i += 1;
-            let d = st.tick(&disc(base + TICK * i as u32, ble, false, false));
+            let d = st.tick(&disc(base + TICK * i as u32, ble, false));
             assert!(!d.switch_to_pc);
         }
-        assert!(st.switch_armed, "3 s of silence must re-arm the switch");
+        assert!(st.switch_armed, "6 silent ticks must re-arm the switch");
 
-        // Advance past the 20 s cooldown while still silent.
+        // Advance past the cooldown while still silent.
         while base + TICK * (i as u32) < base + Duration::from_secs(25) {
             i += 1;
-            let _ = st.tick(&disc(base + TICK * i as u32, ble, false, false));
+            let _ = st.tick(&disc(base + TICK * i as u32, ble, false));
         }
 
         // A fresh playback now switches again.
         let mut second = 0;
         for _ in 0..2 {
             i += 1;
-            let d = st.tick(&disc(base + TICK * i as u32, ble, true, true));
+            let d = st.tick(&disc(base + TICK * i as u32, ble, true));
             if d.switch_to_pc {
                 second += 1;
             }
@@ -3171,7 +3878,7 @@ mod tests {
         let mut switches = 0;
         for i in 1..=10u64 {
             let now = base + TICK * i as u32;
-            let d = st.tick(&disc(now, Some((now, false)), true, true));
+            let d = st.tick(&disc(now, Some((now, false)), true));
             if d.switch_to_pc {
                 switches += 1;
             }
@@ -3185,7 +3892,7 @@ mod tests {
         let mut switches2 = 0;
         for i in 1..=10u64 {
             let now = base2 + Duration::from_secs(200) + TICK * i as u32;
-            let d = st2.tick(&disc(now, Some((advert_at, true)), true, true));
+            let d = st2.tick(&disc(now, Some((advert_at, true)), true));
             if d.switch_to_pc {
                 switches2 += 1;
             }
@@ -3199,96 +3906,15 @@ mod tests {
         assert!(!ble_awake_recently(None, base2, Duration::from_secs(180)));
     }
 
-    /// Test 5a — a playing session that goes silent for 10 ticks (5 s) releases.
     #[test]
-    fn connected_silence_for_5s_idle_releases() {
+    fn pause_keeps_the_link_indefinitely() {
         let base = Instant::now();
-        let mut st = SwitchState::with_config(cfg());
-        // One holding tick first (a real playback session).
-        let _ = st.tick(&conn(base + TICK, false, false, true));
-        let mut releases = 0;
-        for i in 2..=11u64 {
-            let d = st.tick(&conn(base + TICK * i as u32, false, false, false));
-            if d.idle_release {
-                releases += 1;
-                assert!(d.clear_connect_requested, "idle release must clear connect_requested");
-            }
+        let mut st = SwitchState::new();
+        for tick in 0..30000 {
+            let decision = st.tick(&conn(base + TICK * tick, tick == 0));
+            assert!(!decision.switch_to_pc);
+            assert!(st.was_connected);
         }
-        assert_eq!(releases, 1, "5 s of connected silence → exactly one idle release");
-    }
-
-    /// Test 5b — a manual connect gets a longer 15 s (30 ticks) grace window
-    /// before idle-releasing (must not release at 5 s, must release at 15 s).
-    #[test]
-    fn manual_connect_without_playback_uses_15s_grace_window() {
-        let base = Instant::now();
-        let mut st = SwitchState::with_config(cfg());
-        let mut early = 0;
-        for i in 1..=29u64 {
-            let d = st.tick(&conn(base + TICK * i as u32, true, false, false));
-            if d.idle_release {
-                early += 1;
-            }
-        }
-        assert_eq!(early, 0, "manual connect must stay connected during the 15 s grace window");
-        let d30 = st.tick(&conn(base + TICK * 30, true, false, false));
-        assert!(d30.idle_release, "manual connect must release after 15 s of silence so iPhone can take over");
-        assert!(d30.clear_manual_connect);
-    }
-
-    /// Test 5c — manual connect → play once → silence for 5 s releases normally.
-    #[test]
-    fn manual_connect_then_play_then_silence_releases() {
-        let base = Instant::now();
-        let mut st = SwitchState::with_config(cfg());
-        let mut i = 0u64;
-        let mut manual = true;
-
-        // Manual connect, no playback yet.
-        i += 1;
-        let d = st.tick(&conn(base + TICK * i as u32, manual, false, false));
-        assert!(!d.idle_release);
-        if d.clear_manual_connect {
-            manual = false;
-        }
-        assert!(manual, "manual guard must survive a silent tick");
-
-        // Playback starts → guard cleared.
-        i += 1;
-        let d = st.tick(&conn(base + TICK * i as u32, manual, true, true));
-        assert!(!d.idle_release);
-        if d.clear_manual_connect {
-            manual = false;
-        }
-        assert!(!manual, "playback must clear the manual-connect guard");
-
-        // Silence for 10 ticks (5 s) → release like any session.
-        let mut releases = 0;
-        for _ in 0..10 {
-            i += 1;
-            let d = st.tick(&conn(base + TICK * i as u32, manual, false, false));
-            if d.idle_release {
-                releases += 1;
-            }
-        }
-        assert_eq!(releases, 1, "after playing once, 5 s of silence releases the session");
-    }
-
-    /// Test 6 — when `idle_release_enabled` is false (default), prolonged silence
-    /// while connected must NEVER release the AirPods.
-    #[test]
-    fn idle_release_disabled_holds_connection_through_silence() {
-        let base = Instant::now();
-        let mut st = SwitchState::with_config(cfg());
-        let mut releases = 0;
-        for i in 1..=60u64 {
-            let mut input = conn(base + TICK * i as u32, false, false, false);
-            input.idle_release_enabled = false;
-            if st.tick(&input).idle_release {
-                releases += 1;
-            }
-        }
-        assert_eq!(releases, 0, "disabled idle release must never drop the link");
     }
 
     /// Test 7 — when `playback_auto_switch` is false, PC playback must NOT pull
@@ -3300,7 +3926,7 @@ mod tests {
         let mut st = SwitchState::with_config(cfg());
         let mut switches = 0;
         for i in 1..=10u64 {
-            let mut input = disc(base + TICK * i as u32, ble, true, true);
+            let mut input = disc(base + TICK * i as u32, ble, true);
             input.playback_auto_switch = false;
             if st.tick(&input).switch_to_pc {
                 switches += 1;
@@ -3310,7 +3936,7 @@ mod tests {
     }
 
     /// Test 8 — after disconnecting while PC is silent, switch arms immediately so
-    /// the next PC playback pulls the buds back without waiting 3 s; disconnecting
+    /// the next PC playback pulls the buds back without a rearm wait; disconnecting
     /// mid-playback disarms so we don't fight the phone.
     #[test]
     fn disconnect_rearm_depends_on_whether_pc_was_playing() {
@@ -3319,14 +3945,130 @@ mod tests {
         let mut st = SwitchState::with_config(cfg());
 
         // Connected while silent, then disconnected while silent → armed immediately.
-        let _ = st.tick(&conn(base + TICK, false, false, false));
-        let _ = st.tick(&disc(base + TICK * 2, ble, false, false));
+        let _ = st.tick(&conn(base + TICK, false));
+        let _ = st.tick(&disc(base + TICK * 2, ble, false));
         assert!(st.switch_armed, "silent disconnect should arm immediately");
 
         // Connected while playing, then disconnected mid-playback → disarmed.
-        let _ = st.tick(&conn(base + TICK * 3, false, true, true));
-        let d = st.tick(&disc(base + TICK * 4, ble, true, true));
+        let _ = st.tick(&conn(base + TICK * 3, false));
+        let d = st.tick(&disc(base + TICK * 4, ble, true));
         assert!(!st.switch_armed, "mid-playback disconnect must disarm to avoid fighting phone");
         assert!(!d.switch_to_pc);
+    }
+
+    /// Issue 01 — preconnect waits while bridge is starting/offline, and
+    /// AutoAttempt retries once if an unavailable BT audio device later sees
+    /// bridge recovery while buds are nearby.
+    #[test]
+    fn issue01_bridge_not_ready_blocks_preconnect_and_recovery_retries_once() {
+        let mut state = super::Snapshot {
+            model: "A2084".into(),
+            experimental_routing: true,
+            playback_auto_switch: true,
+            bridge_state: "starting".into(),
+            ..Default::default()
+        };
+        let advert = super::le::ProximityData {
+            model_id: 0x200e, lid_open: true, left: Some(90), ..Default::default()
+        };
+        let t = Instant::now();
+        for phase in ["starting", "offline", "running"] {
+            state.bridge_state = phase.into();
+            let mut pre = super::preconnect::Preconnect::default();
+            assert_eq!(
+                super::observe_preconnect(&mut pre, t, &state, &advert, true, false, false),
+                phase == "running"
+            );
+            assert_eq!(pre.take_deferred(t + TICK, true), phase != "running");
+            assert!(!pre.take_deferred(t + TICK, true));
+        }
+        let mut a = super::AutoAttempt::new(true, t);
+        a.device_unavailable = true;
+        // Without bridge recovery, passive silent failure does not blindly loop.
+        assert!(a.retry(t + TICK, true, false, false).is_none());
+        // Once bridge recovers while nearby, allow exactly one retry.
+        a.bridge_recovered = true;
+        assert!(a.retry(t + TICK, false, false, false).is_none(), "not nearby -> no retry");
+        let recovered = super::AutoAttempt::start(true, t, true);
+        assert!(recovered.retry(t + TICK, true, true, true).is_none());
+        let second = a.retry(t + TICK, true, false, false).expect("one recovery retry");
+        assert!(second.retried);
+        assert!(second.retry(t + 2 * TICK, true, false, false).is_none(), "never retry twice");
+    }
+
+    /// Issue 03 — single bud worn while the other sits in the case must NOT be
+    /// treated as "both returned to case" on disconnect, whereas both buds in
+    /// the case MUST re-arm auto-connect for a continuous game.
+    #[test]
+    fn issue03_single_bud_in_case_on_disconnect_does_not_rearm_continuous_game() {
+        use super::aap::EarStatus::*;
+        use super::output_route::{CASE, OUT, UNKNOWN};
+
+        assert!(!super::returned_to_case_on_disconnect([InEar, InCase], OUT));
+        assert!(!super::returned_to_case_on_disconnect([InCase, OutOfEar], OUT));
+        assert!(!super::returned_to_case_on_disconnect([InEar, InCase], CASE));
+        assert!(super::returned_to_case_on_disconnect([InCase, InCase], CASE));
+        assert!(super::returned_to_case_on_disconnect([InCase, InCase], UNKNOWN));
+        assert!(super::returned_to_case_on_disconnect([Disconnected, Disconnected], CASE));
+
+        // End-to-end SwitchState check: continuous game stays disarmed when
+        // single bud remained worn and phone took over.
+        let t = Instant::now();
+        let mut sw = SwitchState::new();
+        sw.tick(&conn(t, true));
+        // Disconnect while single-ear worn -> ble_awake is NOT forced to false.
+        let returned = super::returned_to_case_on_disconnect([InEar, InCase], OUT);
+        assert!(!returned);
+        for i in 1..=5 {
+            assert!(!sw.tick(&disc(t + TICK * i, Some((t + TICK * i, true)), true)).switch_to_pc);
+        }
+        // Now both buds truly go into the case -> ble_awake becomes false -> re-arms!
+        assert!(super::returned_to_case_on_disconnect([InCase, InCase], CASE));
+        assert!(!sw.tick(&disc(t + TICK * 6, Some((t + TICK * 6, false)), true)).switch_to_pc);
+        assert!(sw.tick(&disc(t + TICK * 7, Some((t + TICK * 7, true)), true)).switch_to_pc);
+    }
+
+    /// Issue 06 — stale low-latency reconnect tasks must abort on manual
+    /// disconnect or when a newer toggle supersedes them.
+    #[test]
+    fn issue06_codec_reconnect_aborts_on_disconnect_or_newer_toggle() {
+        assert!(super::should_run_codec_reconnect(3, 3, false, true));
+        // Manual disconnect during the 1.5 s delay.
+        assert!(!super::should_run_codec_reconnect(3, 4, true, false));
+        assert!(!super::should_run_codec_reconnect(3, 3, true, true));
+        assert!(!super::should_run_codec_reconnect(3, 3, false, false));
+        // Rapid consecutive toggles: older generation 3 superseded by 4.
+        assert!(!super::should_run_codec_reconnect(3, 4, false, true));
+        assert!(super::should_run_codec_reconnect(4, 4, false, true));
+    }
+}
+
+#[cfg(test)]
+mod codec_switch_tests {
+    use super::CodecSwitch;
+
+    #[test]
+    fn issue06_cancel_before_disconnect_preserves_original_link() {
+        let mut s = CodecSwitch::default();
+        s.queue(false, true);
+        assert!(s.needs_disconnect(true));
+        s.queue(true, true);
+        assert!(!s.needs_disconnect(false));
+        s.finish_write(false);
+        assert!(!s.restoring);
+    }
+
+    #[test]
+    fn issue06_after_disconnect_latest_toggle_inherits_one_reconnect() {
+        let mut s = CodecSwitch::default();
+        s.queue(false, true);
+        s.finish_write(true);
+        for connected in [true, false] {
+            s.queue(true, connected);
+            assert!(!s.needs_disconnect(false));
+            s.finish_write(false);
+        }
+        assert!(std::mem::take(&mut s.restoring));
+        assert!(!s.restoring);
     }
 }

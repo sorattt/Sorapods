@@ -12,15 +12,19 @@ using Windows.Graphics;
 
 namespace NTPods.WinUI.Popup;
 
-/// A centred, borderless, always-on-top card shown when the AirPods are nearby
-/// (the case is opened) but not connected — the iOS-style "Connect?" prompt with
-/// the device image, name and a Connect button. Unlike the passive connection
-/// island, this one is INTERACTIVE, so it is activatable (a no-activate window
-/// wouldn't route the button click). It self-closes after a timeout, on Connect,
-/// or on dismiss. Every windowing call is guarded so a popup failure never crashes
-/// the app — at worst there is simply no prompt.
+/// A borderless, always-on-top card shown when the AirPods are nearby (the case
+/// is opened) but not connected — the iOS-style "Connect?" prompt with the
+/// device image, name and a Connect button. It sits in the bottom-right corner
+/// of the work area, matching the connection island. Unlike the passive
+/// connection island, this one is INTERACTIVE, so it is activatable (a
+/// no-activate window wouldn't route the button click). It self-closes after a
+/// timeout, on Connect, or on dismiss. Every windowing call is guarded so a
+/// popup failure never crashes the app — at worst there is simply no prompt.
 public sealed class ConnectPromptWindow : Window
 {
+    // Gap to the right/bottom edge of the work area — matches IslandWindow.
+    private const double EdgeMarginDip = 12;
+
     private readonly DispatcherQueueTimer _autoClose;
     private bool _closed;
 
@@ -128,13 +132,13 @@ public sealed class ConnectPromptWindow : Window
         }
     }
 
-    /// Size to content and centre on the display's work area, then round the corners.
+    /// Size to content and anchor to the bottom-right corner of the display's
+    /// work area (same corner as the connection island), then round the corners.
     private void Prepare()
     {
-        double scale = (Content as FrameworkElement)?.XamlRoot?.RasterizationScale ?? 1.0;
-        if (scale <= 0) scale = 1.0;
-
         var fe = (FrameworkElement)Content;
+        double scale = PopupPlacement.ScaleFor(fe);
+
         fe.Measure(new Windows.Foundation.Size(300, double.PositiveInfinity));
         double wDip = 300, hDip = fe.DesiredSize.Height > 0 ? fe.DesiredSize.Height : 260;
 
@@ -142,11 +146,9 @@ public sealed class ConnectPromptWindow : Window
         int h = (int)Math.Ceiling(hDip * scale);
         try { AppWindow.Resize(new SizeInt32(w, h)); } catch { }
 
-        var area = DisplayArea.GetFromWindowId(AppWindow.Id, DisplayAreaFallback.Nearest);
-        var work = area.WorkArea;
-        int x = work.X + (work.Width - w) / 2;
-        int y = work.Y + work.Height - h - (int)Math.Round(56 * scale); // bottom-centre
-        try { AppWindow.Move(new PointInt32(x, y)); } catch { }
+        var work = PopupPlacement.WorkAreaFor(this);
+        var pos = PopupPlacement.BottomRight(work, w, h, scale, EdgeMarginDip);
+        try { AppWindow.Move(pos); } catch { }
 
         try { RoundCorners(); } catch { }
     }

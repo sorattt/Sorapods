@@ -71,7 +71,9 @@ public sealed class DaemonClient : IDisposable
     public void SetHeartRate(bool on) => Send(new SetHeartRateCmd { On = on });
     public void SetStereoLock(bool enabled) => Send(new SetStereoLockCmd { Enabled = enabled });
     public void SetPlaybackAutoSwitch(bool enabled) => Send(new SetPlaybackAutoSwitchCmd { Enabled = enabled });
-    public void SetIdleRelease(bool enabled) => Send(new SetIdleReleaseCmd { Enabled = enabled });
+    public void SetExperimentalRouting(bool enabled) => Send(new SetExperimentalRoutingCmd { Enabled = enabled });
+    public void SetEarDetection(bool enabled) => Send(new SetEarDetectionCmd { Enabled = enabled });
+    public void SetLowLatency(bool enabled) => Send(new SetLowLatencyCmd { Enabled = enabled });
     public void RetryBridge() => Send(new RetryBridgeCmd());
     public void Connect() => Send(new ConnectCmd());
     public void Disconnect() => Send(new DisconnectCmd());
