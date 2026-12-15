@@ -499,7 +499,7 @@ internal sealed class Engine
         _hci.SetSharedRouting(client, enabled ? address : 0, disabledAddress: enabled ? 0 : address);
         if (enabled)
         {
-            // ntpodsd already holds its own Apple PnP SDP record before sending SetSharedRouting(true).
+            // sorapodsd already holds its own Apple PnP SDP record before sending SetSharedRouting(true).
             Interlocked.Increment(ref _sdpGeneration);
             _bootstrapSdp.Unregister("handed off to daemon");
         }
@@ -515,7 +515,7 @@ internal sealed class Engine
         _hci.ClearSharedRoutingClient(client);
         if (!_stop.IsCancellationRequested && _running.IsSet && _hci.RoutingClientCount == 0 && HasAnySharedRouting())
         {
-            // If ntpodsd exited while the bridge stays up, keep Apple PnP SDP published after a short grace window.
+            // If sorapodsd exited while the bridge stays up, keep Apple PnP SDP published after a short grace window.
             ScheduleBootstrapSdp("daemon disconnected", delayMs: 600);
         }
     }

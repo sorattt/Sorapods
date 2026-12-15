@@ -2,16 +2,18 @@
 
 Sorapods 是 Windows 10/11 x64 的 AirPods 托盘助手。你可以查看左右耳和充电仓电量，切换降噪与通透模式，摘下耳机时自动暂停，或在电脑开始播放时自动连接。与 iPhone 自动切换仍属实验功能，默认关闭。
 
-主要适配 Intel AX211 和第一代 AirPods Pro（H1）。其他蓝牙适配器及耳机型号的兼容性尚未确认。程序和服务沿用 NTPods 与 AirPodsBridge 名称。
+主要适配 Intel AX211 和第一代 AirPods Pro（H1）。其他蓝牙适配器及耳机型号的兼容性尚未确认。启动器需要 .NET 10 x64 运行时，桥接服务仍使用 AirPodsBridge 名称。
 
 ## 下载与首次安装
+
+> 本文对应改名后的源码构建。v0.1.0 发布包仍使用旧文件名，请按包内说明操作。升级前请退出旧客户端。新版前端首次启动时会复制旧配置、界面设置和麦克风名称，保留原文件。可用 `scripts\install-shortcut.ps1` 重新创建快捷方式。窗口 × 仅隐藏到托盘，托盘菜单「退出」关闭前端与守护进程，桥接服务继续运行。
 
 > 桥接服务会接管蓝牙适配器，安装和恢复时可能中断蓝牙键鼠。请先准备有线输入设备，并阅读[安装与回滚说明](ARCHITECTURE.md)。
 
 1. 从 [Releases](https://github.com/sorattt/Sorapods/releases/latest) 下载名称以 `win-x64.zip` 结尾的发布包。完整解压到固定目录，保留 `dist` 和 `scripts`。服务注册后请勿移动目录。
-2. 在解压后的 `NTPods.exe` 所在目录打开管理员 PowerShell，运行 `.\scripts\install-usbip.ps1`。脚本会联网下载并校验 usbip-win2。安装完成后重启电脑。
+2. 在解压后的 `Sorapods.exe` 所在目录打开管理员 PowerShell，运行 `.\scripts\install-usbip.ps1`。脚本会联网下载并校验 usbip-win2。安装完成后重启电脑。
 3. 回到同一目录，以管理员身份打开 PowerShell，运行 `.\scripts\install-service.ps1` 安装并启动桥接服务。
-4. 在 Windows 蓝牙设置中配对 AirPods，双击 `NTPods.exe` 并确认管理员提示。关闭窗口后可从托盘重新打开。在「设置 → 快速切换与快捷键」中可启用 `Ctrl+Alt+A` 切换连接。
+4. 在 Windows 蓝牙设置中配对 AirPods，双击 `Sorapods.exe` 并确认管理员提示。关闭窗口后可从托盘重新打开。在「设置 → 快速切换与快捷键」中可启用 `Ctrl+Alt+A` 切换连接。
 
 如需交还蓝牙适配器，请在同一目录用管理员 PowerShell 运行 `.\scripts\restore-native.ps1`。
 
@@ -20,9 +22,9 @@ Sorapods 是 Windows 10/11 x64 的 AirPods 托盘助手。你可以查看左右�
 [已知问题与验收清单](KNOWN_ISSUES.md) 汇总了自动连接、播放切换及电量显示的 8 项问题，并单独记录短暂断声的排查进度。
 
 1. 新机器请先看 [架构、安装和回滚](ARCHITECTURE.md)。桥接服务会接管蓝牙适配器，安装、恢复和重启服务可能中断其他蓝牙设备。
-2. 双击根目录的 `NTPods.exe`，在 Windows 管理员确认框选择“是”。启动器和 `dist\app\ntpods-winui.exe` 均内嵌 `requireAdministrator`。前端会请求启动已安装的桥接服务，并以相同权限拉起同目录的守护进程。关闭主窗口后仍在托盘运行。启动器还会自动应用 `dist\app-staging` 与 `dist\bridge-staging` 中的待更新包（更新服务包可能短暂中断其他蓝牙连接）。普通权限的登录启动项可能无法自动运行要求管理员权限的应用，本次未更改系统登录设置。
+2. 双击根目录的 `Sorapods.exe`，在 Windows 管理员确认框选择“是”。启动器和 `dist\app\sorapods-winui.exe` 均内嵌 `requireAdministrator`。前端会请求启动已安装的桥接服务，并以相同权限拉起同目录的守护进程。关闭主窗口后仍在托盘运行。启动器还会自动应用 `dist\app-staging` 与 `dist\bridge-staging` 中的待更新包（更新服务包可能短暂中断其他蓝牙连接）。普通权限的登录启动项可能无法自动运行要求管理员权限的应用，本次未更改系统登录设置。
 3. 打开「设置 → 快速切换与快捷键」。可开启全局快捷键 `Ctrl+Alt+A` 在连接和断开之间切换。手动断开会阻止播放自动拉回，直到再次主动连接，或耳机离开超过 45 秒后重新出现并唤醒。
-4. 守护进程配置和日志分别在 `%LOCALAPPDATA%\NTPods\config.json` 和 `daemon.log`。日志可能包含蓝牙地址，分享前请脱敏。
+4. 守护进程配置和日志分别在 `%LOCALAPPDATA%\Sorapods\config.json` 和 `daemon.log`。日志可能包含蓝牙地址，分享前请脱敏。
 
 从源码构建需要 .NET 10 SDK、Windows 构建工具和 Rust MSVC 工具链。在根目录运行 `cargo test --manifest-path src/daemon/Cargo.toml` 测试守护进程，运行 `.\scripts\build.ps1` 构建桥接服务、守护进程、WinUI 和启动器。构建与安装服务是分开的操作。
 
@@ -70,7 +72,7 @@ pwsh -NoProfile -File .\scripts\check-routing.ps1
 在 PowerShell 中观察切换记录。下面的命令显示实验路由、佩戴状态和默认输出的变化。
 
 ```powershell
-Get-Content "$env:LOCALAPPDATA\NTPods\daemon.log" -Tail 150 -Wait | Select-String 'routing:|output:'
+Get-Content "$env:LOCALAPPDATA\Sorapods\daemon.log" -Tail 150 -Wait | Select-String 'routing:|output:'
 ```
 
 | 消息 | 含义 |
@@ -393,3 +395,10 @@ Get-Content "$env:LOCALAPPDATA\NTPods\daemon.log" -Tail 150 -Wait | Select-Strin
 ### 2026-12-15 · Git 联合署名维护
 
 更新联合署名邮箱，使用 `.mailmap` 统一旧提交中的同名署名。已用 `git check-mailmap` 核对映射。未改动程序和发布包，未复测硬件。
+
+### 2026-12-15 · Sorapods 更名与托盘退出
+
+- 启动器、WinUI、守护进程、IPC、脚本及配置目录统一更名。保留上游引用、旧版迁移入口和历史记录。首次启动时若新目录不存在，前端从旧目录复制三个设置文件。
+- 托盘退出时解除窗口关闭拦截，停止重连后请求守护进程退出，分别清理通知、托盘和窗口。单击 × 仍然只隐藏主窗口。
+- 四个组件构建通过，守护进程测试通过 146 项，忽略 2 项。模拟测试覆盖重复退出、清理异常、退出顺序和配置复制。WinUI 构建仍有 SQLitePCLRaw.lib.e_sqlite3 2.1.11 的 NU1903 警告。
+- 未在实际桌面验证新版托盘退出、设备切换或全新安装。回归时分别在主窗打开和隐藏状态点击托盘退出，核对两个客户端进程均结束、桥接服务继续运行。

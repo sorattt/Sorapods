@@ -1,11 +1,11 @@
 ﻿#requires -Version 5.1
 <#
 .SYNOPSIS
-    启动 NTPods.WinUI 前端（托盘 + 主窗）。
+    启动 Sorapods.WinUI 前端（托盘 + 主窗）。
 
 .DESCRIPTION
-    启动 dist\app\ntpods-winui.exe。若该文件不存在，则提示先运行 scripts\build.ps1。
-    该前端会自动通过命名管道连接（并在需要时拉起）ntpodsd.exe。
+    启动 dist\app\sorapods-winui.exe。若该文件不存在，则提示先运行 scripts\build.ps1。
+    该前端会自动通过命名管道连接（并在需要时拉起）sorapodsd.exe。
 
 .EXAMPLE
     .\scripts\start-app.ps1
@@ -18,7 +18,7 @@ $ErrorActionPreference = 'Stop'
 
 $ScriptDir = $PSScriptRoot
 $Root      = Split-Path -Parent $ScriptDir
-$AppExe    = Join-Path $Root 'dist\app\ntpods-winui.exe'
+$AppExe    = Join-Path $Root 'dist\app\sorapods-winui.exe'
 
 if (-not (Test-Path -LiteralPath $AppExe)) {
     Write-Host "[ERROR] 未找到前端可执行文件：$AppExe" -ForegroundColor Red
@@ -26,7 +26,7 @@ if (-not (Test-Path -LiteralPath $AppExe)) {
     exit 1
 }
 
-Write-Host "==> 启动 NTPods.WinUI：$AppExe" -ForegroundColor Cyan
+Write-Host "==> 启动 Sorapods.WinUI：$AppExe" -ForegroundColor Cyan
 try {
     Start-Process -FilePath $AppExe -WorkingDirectory (Split-Path -Parent $AppExe)
 } catch {

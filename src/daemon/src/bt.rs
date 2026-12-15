@@ -55,7 +55,7 @@ const HANDSFREE: GUID = GUID {
 // true)` then ENABLES AudioSink and explicitly DISABLES Hands-Free. Turning the
 // lock off restores the old behaviour (both profiles enabled, HFP available).
 //
-// Persisted by the daemon to %LOCALAPPDATA%\NTPods\config.json (default true),
+// Persisted by the daemon to %LOCALAPPDATA%\Sorapods\config.json (default true),
 // and toggled through `Command::SetStereoLock`.
 static STEREO_LOCK: AtomicBool = AtomicBool::new(true);
 

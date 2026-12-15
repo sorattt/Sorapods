@@ -2,7 +2,7 @@
 
   <!--
     AirPodsBridge.Service: a standalone, self-contained port of the WPods LocalSystem background service.
-    It exposes the AirPods AAP channel (L2CAP PSM 0x1001) over a named pipe for the ntpodsd Rust daemon,
+    It exposes the AirPods AAP channel (L2CAP PSM 0x1001) over a named pipe for the sorapodsd Rust daemon,
     running the Bluetooth adapter through the in-box WinUSB driver + Microsoft-signed usbip-win2 (no Test Mode).
 
     This project is intentionally independent of refs/wpods/Directory.Build.props and refs/wpods/global.json so

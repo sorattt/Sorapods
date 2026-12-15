@@ -1,5 +1,5 @@
 [package]
-name = "ntpods-ipc"
+name = "sorapods-ipc"
 version = "0.1.0"
 edition = "2021"
 description = "Shared IPC protocol (Command/Event types) between the custom Rust daemon and its UIs."

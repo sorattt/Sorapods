@@ -1,4 +1,4 @@
-//! ntpodsd — the NTPods Windows daemon. Owns the exclusive AAP driver
+//! sorapodsd — the Sorapods Windows daemon. Owns the exclusive AAP driver
 //! handle, the AAP session, and the hi-res mic pipeline, and serves the tray /
 //! full app over a named-pipe IPC (NDJSON). See ../../../docs/windows/daemon-ipc/PLAN.md.
 //! Runs headless — no console window (it's spawned by the tray/app).
@@ -36,8 +36,8 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use ntpods_ipc as ipc;
-use ntpods_ipc::{
+use sorapods_ipc as ipc;
+use sorapods_ipc::{
     from_line, to_line, Command, Event, Snapshot, PIPE_CMDS, PIPE_EVENTS, PIPE_L2CAP_RX,
     PIPE_L2CAP_TX,
 };
@@ -102,14 +102,14 @@ pub(crate) fn log(s: &str) {
         if let Ok(mut f) = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
-            .open(format!("{la}\\NTPods\\daemon.log"))
+            .open(format!("{la}\\Sorapods\\daemon.log"))
         {
             let _ = writeln!(f, "{ts} {s}");
         }
     }
 }
 
-fn battery_text(b: &ntpods_ipc::Battery, connected: bool) -> String {
+fn battery_text(b: &sorapods_ipc::Battery, connected: bool) -> String {
     if !connected {
         return "Disconnected".to_string();
     }
@@ -2550,9 +2550,9 @@ fn run_receiver(ctx: Ctx) {
         // EXPERIMENT (opt-in): one-shot GATT discovery — walk the buds' GATT server as
         // a CLIENT to find any heart-rate characteristic we never enumerated. It wakes
         // hearing-assist and blocks the AAP loop while it listens, so it must NOT run in
-        // normal use — it's gated behind the NTPODS_GATT_PROBE env flag (start the
+        // normal use — it's gated behind the SORAPODS_GATT_PROBE env flag (start the
         // daemon with that var set to enable it). Runs once per session.
-        if std::env::var_os("NTPODS_GATT_PROBE").is_some() {
+        if std::env::var_os("SORAPODS_GATT_PROBE").is_some() {
             static GATT_PROBED: AtomicBool = AtomicBool::new(false);
             if !GATT_PROBED.swap(true, Ordering::Relaxed) {
                 for line in gatt::probe(&driver) {
@@ -3378,11 +3378,11 @@ fn poll_mic(ctx: Ctx) {
     }
 }
 
-/// `%LOCALAPPDATA%\NTPods\config.json`.
+/// `%LOCALAPPDATA%\Sorapods\config.json`.
 fn config_path() -> Option<std::path::PathBuf> {
     std::env::var("LOCALAPPDATA")
         .ok()
-        .map(|la| std::path::Path::new(&la).join("NTPods").join("config.json"))
+        .map(|la| std::path::Path::new(&la).join("Sorapods").join("config.json"))
 }
 
 /// Read `stereo_lock` from config.json (default `true` when absent/unreadable).
@@ -3510,7 +3510,7 @@ fn update_config_json(mutate: impl FnOnce(&mut serde_json::Map<String, serde_jso
 fn main() {
     // Single instance: never run two daemons over the one exclusive driver.
     unsafe {
-        let name = wide("Local\\NTPodsDaemonSingleton");
+        let name = wide("Local\\SorapodsDaemonSingleton");
         let _ = CreateMutexW(ptr::null(), 0, name.as_ptr());
         if GetLastError() == ERROR_ALREADY_EXISTS {
             return;
@@ -3520,9 +3520,9 @@ fn main() {
     // The data folder (log, heart-rate db, mic name). The MSI installs the exes in
     // Program Files and never creates it, so make sure it exists before logging.
     if let Ok(la) = std::env::var("LOCALAPPDATA") {
-        let _ = std::fs::create_dir_all(format!("{la}\\NTPods"));
+        let _ = std::fs::create_dir_all(format!("{la}\\Sorapods"));
     }
-    log("=== ntpodsd start ===");
+    log("=== sorapodsd start ===");
     // Stereo-Lock: persisted in config.json, applied to the bt module global so the
     // first `set_audio_connected` already enables A2DP-only (HFP forced off).
     let stereo_lock = load_stereo_lock();

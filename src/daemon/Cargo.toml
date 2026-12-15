@@ -1,11 +1,11 @@
 [package]
-name = "ntpodsd"
+name = "sorapodsd"
 version = "0.1.0"
 edition = "2021"
-description = "NTPods custom Windows daemon — pure-Rust, driver-free; talks to AirPodsBridge.Service over named pipes."
+description = "Sorapods custom Windows daemon — pure-Rust, driver-free; talks to AirPodsBridge.Service over named pipes."
 
 [dependencies]
-ntpods-ipc = { path = "../ipc" }
+sorapods-ipc = { path = "../ipc" }
 serde_json = "1"
 # Device/admin-free Win32 surface. The kernel AAP/mic drivers, SetupDi and
 # DeviceIoControl are all gone — the AAP session now rides the AirPodsBridge
@@ -48,7 +48,7 @@ windows = { version = "0.58", features = [
 ] }
 
 [[bin]]
-name = "ntpodsd"
+name = "sorapodsd"
 path = "src/main.rs"
 
 [profile.release]

@@ -1,4 +1,4 @@
-# NTPods / AirPodsBridge 技术架构与使用手册
+# Sorapods / AirPodsBridge 技术架构与使用手册
 
 > 适用平台：Windows 10/11 x64 · 目标机型：Intel Wi-Fi 6E AX211 蓝牙适配器（USB `8087:0033`）+ AirPods Pro 1（`0x200E`）
 > 本手册描述本仓库交付的三层架构、免测试模式的设计取舍、针对本机硬件的定制优化、安装启用、日常使用与一键回滚。
@@ -7,22 +7,22 @@
 
 ## 1. 总览：三大组件与数据流
 
-本方案把参考项目 `wpods`（WinUSB + usbip-win2 + 用户态 HCI 代理）与 `ntpods`（Rust 守护进程 + WinUI 3 前端）的最佳实践融合为**零自研内核驱动**的三层结构：
+本方案把参考项目 `wpods`（WinUSB + usbip-win2 + 用户态 HCI 代理）与 `sorapods`（Rust 守护进程 + WinUI 3 前端）的最佳实践融合为**零自研内核驱动**的三层结构：
 
 ```
 ┌──────────────────────────────────────────────────────────────────────────┐
 │                             用户态应用层                                    │
 │                                                                          │
-│   NTPods.WinUI (ntpods-winui.exe)                                        │
+│   Sorapods.WinUI (sorapods-winui.exe)                                        │
 │   ├─ 托盘常驻 / 主窗 / 灵动岛弹窗 / 电量・降噪・听力图等卡片                   │
-│   └─ IPC 客户端：\\.\pipe\NTPods-events / NTPods-cmds  (NDJSON)            │
+│   └─ IPC 客户端：\\.\pipe\Sorapods-events / Sorapods-cmds  (NDJSON)            │
 └───────────────▲───────────────────────────────────────────┬──────────────┘
                 │ 事件 (只写)                                │ 命令 (只读)
                 │                                            ▼
 ┌───────────────┴──────────────────────────────────────────────────────────┐
 │                           守护进程层（用户态）                              │
 │                                                                          │
-│   ntpodsd (ntpodsd.exe)                                                  │
+│   sorapodsd (sorapodsd.exe)                                                  │
 │   ├─ AAP 会话管理（PSM 0x1001）・电池 / 降噪 / 入耳检测 / 心率解析            │
 │   ├─ 高清麦 AAC-ELD 解码 → 虚拟麦 PCM 管线                                 │
 │   └─ 经命名管道向 AirPodsBridge.Service 请求 L2CAP 代理帧                    │
@@ -47,23 +47,23 @@
         AirPods Pro、Joy-Con 等全部蓝牙设备照常配对连接。
 ```
 
-**关键点**：AirPodsBridge.Service 独占真实适配器并通过 usbip-win2 把一台「虚拟蓝牙适配器」交还给 Windows。于是系统蓝牙栈以为一切正常（AirPods、Joy-Con、键鼠都能用），而 NTPods 的 AAP 通道与麦克风数据则在用户态被截取、转发。
+**关键点**：AirPodsBridge.Service 独占真实适配器并通过 usbip-win2 把一台「虚拟蓝牙适配器」交还给 Windows。于是系统蓝牙栈以为一切正常（AirPods、Joy-Con、键鼠都能用），而 Sorapods 的 AAP 通道与麦克风数据则在用户态被截取、转发。
 
 ### 组件职责一览
 
 | 组件 | 产物 | 语言/运行时 | 关键职责 |
 |---|---|---|---|
 | `AirPodsBridge.Service` | `dist/bridge/AirPodsBridge.Service.exe` | C# / .NET 10，`LocalSystem` 服务 | 适配器接管、WinUSB 读写、HCI/L2CAP 代理、USB/IP 服务、虚拟麦呈现 |
-| `ntpodsd` | `dist/app/ntpodsd.exe` | Rust（`opt-level=s` + LTO + strip） | AAP 会话、协议解析、高清麦解码、事件/命令 IPC |
-| `NTPods.WinUI` | `dist/app/ntpods-winui.exe` | C# / WinUI 3（WindowsAppSDK 1.7） | 托盘与主窗 UI、设备控制、设置、历史记录 |
+| `sorapodsd` | `dist/app/sorapodsd.exe` | Rust（`opt-level=s` + LTO + strip） | AAP 会话、协议解析、高清麦解码、事件/命令 IPC |
+| `Sorapods.WinUI` | `dist/app/sorapods-winui.exe` | C# / WinUI 3（WindowsAppSDK 1.7） | 托盘与主窗 UI、设备控制、设置、历史记录 |
 
-> `ntpodsd.exe` 与 `ntpods-winui.exe` **必须同目录**：托盘按文件名拉起守护进程，二者靠命名管道通信。
+> `sorapodsd.exe` 与 `sorapods-winui.exe` **必须同目录**：托盘按文件名拉起守护进程，二者靠命名管道通信。
 
 ---
 
 ## 2. 为什么免测试模式、且保持 Secure Boot 开启
 
-参考项目 `ntpods` 自带两个**自研内核驱动**（KMDF L2CAP 驱动 + ACX/PortCls 虚拟麦驱动），必须对驱动做测试签名，从而要求开启 **Test Mode** 并**关闭 Secure Boot**——这会降低整机安全基线。
+参考项目 `sorapods` 自带两个**自研内核驱动**（KMDF L2CAP 驱动 + ACX/PortCls 虚拟麦驱动），必须对驱动做测试签名，从而要求开启 **Test Mode** 并**关闭 Secure Boot**——这会降低整机安全基线。
 
 本方案刻意**不加载任何自研内核驱动**，因此完全不需要测试模式：
 
@@ -71,7 +71,7 @@
 2. **虚拟适配器由微软签名的 usbip-win2 提供**：`UsbIpServer` 实现 USB/IP 协议，usbip-win2（BSD-2-Clause、**微软签名**）作为虚拟 USB 主机控制器把适配器交还系统；符合 Secure Boot 的签名要求。
 3. **AAP 通道在用户态截取**：`HciProxy` 在系统蓝牙栈与控制器之间拦截 HCI，隐藏服务自用的 PSM `0x1001`/RFCOMM/AVDTP，Windows 侧完全无感，无需内核 L2CAP profile 驱动。
 
-> 结论：因为没有任何未签名的内核组件，**Test Mode 关闭、Secure Boot 可保持开启**，整机安全与系统更新兼容性都不受影响。这也是选择本方案而非纯 `ntpods` 驱动路线的根本原因。
+> 结论：因为没有任何未签名的内核组件，**Test Mode 关闭、Secure Boot 可保持开启**，整机安全与系统更新兼容性都不受影响。这也是选择本方案而非纯 `sorapods` 驱动路线的根本原因。
 
 ---
 
@@ -90,7 +90,7 @@
 
 - 机型表按 AAP `0x1D` 型号与 product id `0x200E` 索引为 **AirPods Pro 1**。
 - Pro 1 采用 W1/H1 芯片，**不支持 AAP `0x58` 立体声麦流**（`StereoMic=false`）：其麦克风改走 Windows 免提模式或 HD voice 实验路径；升级迁移脚本对无立体声麦机型（含 `0x200E`）单独处理麦克风设置。
-- 常规能力（电量、降噪/通透切换、入耳检测、重命名等）走标准 AAP 通道，`ntpodsd` 统一解析。
+- 常规能力（电量、降噪/通透切换、入耳检测、重命名等）走标准 AAP 通道，`sorapodsd` 统一解析。
 
 ### 3.3 与 Joy-Con 等其它蓝牙设备共存
 
@@ -110,7 +110,7 @@
 ```
 产出：
 - `dist\bridge\AirPodsBridge.Service.exe`
-- `dist\app\ntpodsd.exe` 与 `dist\app\ntpods-winui.exe`（同目录）
+- `dist\app\sorapodsd.exe` 与 `dist\app\sorapods-winui.exe`（同目录）
 
 ### 第 2 步：安装 usbip-win2 虚拟总线并重启
 ```powershell
@@ -122,7 +122,7 @@
 ### 第 3 步：安装并启动服务 + 打开前端
 ```powershell
 .\scripts\install-service.ps1     # 注册 LocalSystem 服务（--install）并打印 --status
-.\scripts\start-app.ps1           # 打开 NTPods.WinUI 托盘前端
+.\scripts\start-app.ps1           # 打开 Sorapods.WinUI 托盘前端
 ```
 > 只想装好但暂不启动服务可加 `.\scripts\install-service.ps1 -NoStart`。
 
@@ -130,10 +130,10 @@
 
 ## 5. 日常使用
 
-- **打开前端**：`.\scripts\start-app.ps1`（或直接运行 `dist\app\ntpods-winui.exe`）。程序常驻托盘，关闭窗口即隐藏。
+- **打开前端**：`.\scripts\start-app.ps1`（或直接运行 `dist\app\sorapods-winui.exe`）。程序常驻托盘，关闭窗口即隐藏。
 - **服务状态**：`dist\bridge\AirPodsBridge.Service.exe --status`（服务状态、绑定的适配器实例、是否处于 guard 保护态）。
 - **重新构建**：改动代码后再次 `.\scripts\build.ps1`；仅构建某层也可直接调用对应的 `dotnet publish` / `cargo build`。
-- **守护进程**：`ntpods-winui.exe` 会在需要时自动拉起 `ntpodsd.exe`，二者通过命名管道 `NTPods-events` / `NTPods-cmds` 通信，无需手动启动守护进程。
+- **守护进程**：`sorapods-winui.exe` 会在需要时自动拉起 `sorapodsd.exe`，二者通过命名管道 `Sorapods-events` / `Sorapods-cmds` 通信，无需手动启动守护进程。
 
 ---
 
@@ -163,9 +163,9 @@
 airpods/
 ├─ src/
 │  ├─ bridge/            AirPodsBridge.Service（C#，LocalSystem 服务）
-│  ├─ daemon/            ntpodsd（Rust 守护进程）
-│  ├─ ipc/               ntpods-ipc（Rust IPC 协议 crate）
-│  └─ winui/NTPods.WinUI NTPods.WinUI（C# / WinUI 3 前端）
+│  ├─ daemon/            sorapodsd（Rust 守护进程）
+│  ├─ ipc/               sorapods-ipc（Rust IPC 协议 crate）
+│  └─ winui/Sorapods.WinUI Sorapods.WinUI（C# / WinUI 3 前端）
 ├─ scripts/
 │  ├─ build.ps1          一键构建（-Clean）
 │  ├─ install-usbip.ps1  安装 usbip-win2 v0.9.8.1（-Force / -DownloadOnly）

@@ -1,7 +1,7 @@
 //! Prefer case reports from our paired AAP session. BLE is coarser, and
 //! proximity packets by themselves cannot prove which pair sent them.
 use crate::{aap, le};
-use ntpods_ipc::{Battery, CaseSource};
+use sorapods_ipc::{Battery, CaseSource};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const DIRECT_TTL: u64 = 120;

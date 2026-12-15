@@ -82,10 +82,10 @@ internal sealed partial class HciProxy
     /// <summary>HD voice is on for the pair (set by the engine).</summary>
     public Func<ulong, bool> HdVoiceOn { get; set; } = static _ => false;
 
-    /// <summary>Persisted shared-routing opt-in for the pair (survives bridge restart / boot before ntpodsd attaches).</summary>
+    /// <summary>Persisted shared-routing opt-in for the pair (survives bridge restart / boot before sorapodsd attaches).</summary>
     public Func<ulong, bool> SharedRoutingOn { get; set; } = static _ => false;
 
-    // Live clients requesting shared-routing control (e.g. ntpodsd). Active clients govern
+    // Live clients requesting shared-routing control (e.g. sorapodsd). Active clients govern
     // PeerA2dpHeld absorption (only hold Windows A2DP while a daemon is alive to wake it),
     // while persisted SharedRoutingOn keeps the HFP service-level gateway ready from boot.
     private readonly Dictionary<object, ulong> _routingClients = [];

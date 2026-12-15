@@ -12,7 +12,7 @@
 pub struct HrDb;
 
 impl HrDb {
-    /// Previously opened `%LOCALAPPDATA%\NTPods\heart-rate.sqlite3`. Now a no-op.
+    /// Previously opened `%LOCALAPPDATA%\Sorapods\heart-rate.sqlite3`. Now a no-op.
     pub fn open(_log: fn(&str)) -> HrDb {
         HrDb
     }

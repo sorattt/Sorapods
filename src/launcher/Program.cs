@@ -9,13 +9,13 @@ using System.Text;
 using System.Threading;
 using Microsoft.Win32;
 
-namespace NTPods.Launcher;
+namespace Sorapods.Launcher;
 
 /// <summary>
-/// 原生无黑框启动器：双击 NTPods.exe 即可启动 NTPods。
+/// 原生无黑框启动器：双击 Sorapods.exe 即可启动 Sorapods。
 ///
 /// 职责：
-///   1. 定位同目录下的 dist\app\ntpods-winui.exe（单文件发布时 AppContext.BaseDirectory 即 exe 所在目录）。
+///   1. 定位同目录下的 dist\app\sorapods-winui.exe（单文件发布时 AppContext.BaseDirectory 即 exe 所在目录）。
 ///   2. 以管理员权限检查 AirPodsBridgeService 状态，在服务未运行时请求启动。
 ///   3. 单实例防重复：WinUI 前端已在运行时唤起其主窗口（而不是再起第二个托盘图标）。
 ///   4. 支持 --tray / --minimized（静默常驻托盘）与 --restart（先温和结束旧实例再重启）。
@@ -49,13 +49,13 @@ internal static class Program
     private const int SW_RESTORE   = 9;
 
     private const string ServiceName = "AirPodsBridgeService";
-    private const string WinUIExeName = "ntpods-winui.exe";
-    private const string WinUIProcessName = "ntpods-winui";
-    private const string DaemonExeName = "ntpodsd.exe";
-    private const string DaemonProcessName = "ntpodsd";
-    private const string MainWindowTitle = "NTPods";
+    private const string WinUIExeName = "sorapods-winui.exe";
+    private const string WinUIProcessName = "sorapods-winui";
+    private const string DaemonExeName = "sorapodsd.exe";
+    private const string DaemonProcessName = "sorapodsd";
+    private const string MainWindowTitle = "Sorapods";
     private const string WinUIWindowClass = "WinUIDesktopWin32WindowClass";
-    private const string CommandsPipeName = "NTPods-cmds";
+    private const string CommandsPipeName = "Sorapods-cmds";
     private const string BridgeStatusPipeName = "AirPodsBridge.Service";
 
     [STAThread]
@@ -73,9 +73,16 @@ internal static class Program
         {
             ShowMessage(
                 "未找到前端程序：\r\n" + appExe + "\r\n\r\n" +
-                "请先在仓库根目录运行 scripts\\build.ps1 完成构建，\r\n然后再双击 NTPods.exe 启动。",
-                "NTPods",
+                "请先在仓库根目录运行 scripts\\build.ps1 完成构建，\r\n然后再双击 Sorapods.exe 启动。",
+                "Sorapods",
                 MB_OK | MB_ICONERROR);
+            return 1;
+        }
+
+        if (Process.GetProcessesByName("ntpods-winui").Length > 0 ||
+            Process.GetProcessesByName("ntpodsd").Length > 0)
+        {
+            ShowMessage("旧版 NTPods 进程仍在运行。请退出旧版，若托盘图标已消失，请在任务管理器中结束旧版前端。", "Sorapods", MB_OK | MB_ICONERROR);
             return 1;
         }
 
@@ -114,7 +121,7 @@ internal static class Program
         if (bridgeUpdated)
         {
             // 服务刚热替换并重新拉起：轮询桥接状态管道，进入 Running 即立刻放行（通常 ~250ms），
-            // 不再固定 Sleep(3500) 导致 Windows 先于 ntpodsd 自动连上耳机而错过 Apple PnP SDP。
+            // 不再固定 Sleep(3500) 导致 Windows 先于 sorapodsd 自动连上耳机而错过 Apple PnP SDP。
             WaitForBridgeRunningPipe(1500);
         }
 
@@ -143,9 +150,9 @@ internal static class Program
                 // 不用死胡同式提示：询问用户是否强制清理残留进程并重启。
                 uint answer = MessageBoxW(
                     IntPtr.Zero,
-                    "检测到 NTPods 正在后台运行，但无法唤起窗口（可能托盘图标丢失或旧进程权限不一致）。\r\n\r\n" +
-                    "是否自动清理后台残留进程并重新启动 NTPods？",
-                    "NTPods",
+                    "检测到 Sorapods 正在后台运行，但无法唤起窗口（可能托盘图标丢失或旧进程权限不一致）。\r\n\r\n" +
+                    "是否自动清理后台残留进程并重新启动 Sorapods？",
+                    "Sorapods",
                     MB_YESNO | MB_ICONQUESTION);
 
                 if (answer != IDYES)
@@ -190,15 +197,15 @@ internal static class Program
         catch (Exception ex)
         {
             ShowMessage(
-                "启动 NTPods 前端失败：\r\n" + ex.Message,
-                "NTPods",
+                "启动 Sorapods 前端失败：\r\n" + ex.Message,
+                "Sorapods",
                 MB_OK | MB_ICONERROR);
             return 1;
         }
     }
 
     // =====================================================================
-    // 若 dist\app-staging 存在待替换文件（如 ntpodsd.exe / ntpods-winui.exe），
+    // 若 dist\app-staging 存在待替换文件（如 sorapodsd.exe / sorapods-winui.exe），
     // 在旧前端与守护进程已结束之后覆盖到 dist\app\ 并清理 staging 目录。
     // =====================================================================
     private static bool HasStagedAppUpdate(string baseDir)
@@ -246,8 +253,8 @@ internal static class Program
         catch (Exception ex)
         {
             ShowMessage(
-                "自动更新 NTPods 客户端文件失败：\r\n" + ex.Message + "\r\n\r\n请先关闭 NTPods 后重试。",
-                "NTPods",
+                "自动更新 Sorapods 客户端文件失败：\r\n" + ex.Message + "\r\n\r\n请先关闭 Sorapods 后重试。",
+                "Sorapods",
                 MB_OK | MB_ICONWARNING);
             return false;
         }
@@ -325,7 +332,7 @@ internal static class Program
         {
             ShowMessage(
                 "自动更新 AirPodsBridgeService 失败：\r\n" + ex.Message + "\r\n\r\n可稍后重试或以管理员运行 scripts\\apply-routing-update.ps1。",
-                "NTPods",
+                "Sorapods",
                 MB_OK | MB_ICONWARNING);
             return false;
         }
@@ -402,9 +409,9 @@ internal static class Program
                         IntPtr.Zero,
                         "未检测到 AirPodsBridgeService 服务。\r\n\r\n" +
                         "请以管理员身份运行 scripts\\install-service.ps1 安装并注册该服务。\r\n\r\n" +
-                        "是否仍要打开 NTPods 界面？\r\n" +
+                        "是否仍要打开 Sorapods 界面？\r\n" +
                         "（选择“是”继续打开界面，选择“否”退出）",
-                        "NTPods",
+                        "Sorapods",
                         MB_YESNO | MB_ICONWARNING);
                     return answer == IDYES;
                 }
@@ -529,7 +536,7 @@ internal static class Program
         // 1) 先让 daemon 通过命令管道优雅退出（300ms 超时）。
         TrySendShutdownCommand();
 
-        // 2) 强制结束 ntpods-winui / ntpodsd。
+        // 2) 强制结束 sorapods-winui / sorapodsd。
         //    注意：MainWindow.OnClosing 会拦截关闭并只隐藏到托盘，CloseMainWindow 无法结束它，
         //    因此这里直接 Kill() 并等待退出。
         Process[] procs = SafeGetProcesses(WinUIProcessName, DaemonProcessName);
@@ -592,8 +599,8 @@ internal static class Program
             // 用户取消了 UAC：无法清理高权限残留进程，给出中文提示并返回失败。
             ShowMessage(
                 "清理后台残留进程失败：需要管理员权限，但用户取消了授权。\r\n\r\n" +
-                "请以管理员身份重新运行 NTPods.exe，或手动结束 ntpods-winui / ntpodsd 进程后重试。",
-                "NTPods",
+                "请以管理员身份重新运行 Sorapods.exe，或手动结束 sorapods-winui / sorapodsd 进程后重试。",
+                "Sorapods",
                 MB_OK | MB_ICONERROR);
             return 1;
         }
@@ -749,7 +756,7 @@ internal static class Program
             string title = GetWindowTitle(hwnd);
             string cls = GetWindowClass(hwnd);
 
-            // 主窗口判定：标题精确等于 "NTPods"，或类名匹配且标题非空（排除托盘菜单 / 灵动岛等无标题辅助窗）。
+            // 主窗口判定：标题精确等于 "Sorapods"，或类名匹配且标题非空（排除托盘菜单 / 灵动岛等无标题辅助窗）。
             if (string.Equals(title, MainWindowTitle, StringComparison.Ordinal))
             {
                 found = hwnd;

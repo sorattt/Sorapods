@@ -1,7 +1,7 @@
 //! Named-pipe transport to **AirPodsBridge.Service** — replaces the old
-//! NTPodsAAP kernel-driver bridge entirely.
+//! SorapodsAAP kernel-driver bridge entirely.
 //!
-//! Every kernel-mode call (`SetupDi*`, `GUID_DEVINTERFACE_NTPODSAAP`,
+//! Every kernel-mode call (`SetupDi*`, `GUID_DEVINTERFACE_SORAPODSAAP`,
 //! `DeviceIoControl`) is gone. The AAP L2CAP channel (PSM 0x1001) is owned by the
 //! user-mode `AirPodsBridge.Service`, and we drive it through two message-mode
 //! named pipes:

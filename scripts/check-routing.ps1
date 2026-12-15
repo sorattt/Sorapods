@@ -1,7 +1,7 @@
 #requires -Version 5.1
 <#
 .SYNOPSIS
-    Read-only summary of NTPods experimental routing events in a daemon log.
+    Read-only summary of Sorapods experimental routing events in a daemon log.
 
 .DESCRIPTION
     Reads the last -Tail lines and counts only known "routing:" events emitted by
@@ -15,7 +15,7 @@
     user names or paths, and it writes no files.
 
 .PARAMETER Path
-    Daemon log to read. Defaults to %LOCALAPPDATA%\NTPods\daemon.log.
+    Daemon log to read. Defaults to %LOCALAPPDATA%\Sorapods\daemon.log.
 
 .PARAMETER Tail
     Number of most recent lines to read. Defaults to 3000.
@@ -28,7 +28,7 @@
 #>
 [CmdletBinding()]
 param(
-    [string]$Path = (Join-Path -Path $env:LOCALAPPDATA -ChildPath 'NTPods\daemon.log'),
+    [string]$Path = (Join-Path -Path $env:LOCALAPPDATA -ChildPath 'Sorapods\daemon.log'),
     [ValidateRange(1, 200000)]
     [int]$Tail = 3000
 )
@@ -102,8 +102,8 @@ catch {
 }
 
 if (-not $exists) {
-    Write-Output 'NTPods routing log check (read-only)'
-    Write-Output 'Log file not found or not readable. Start NTPods first.'
+    Write-Output 'Sorapods routing log check (read-only)'
+    Write-Output 'Log file not found or not readable. Start Sorapods first.'
     exit 2
 }
 
@@ -111,7 +111,7 @@ try {
     $lines = @(Get-Content -LiteralPath $Path -Tail $Tail -Encoding UTF8 -ErrorAction Stop)
 }
 catch {
-    Write-Output 'NTPods routing log check (read-only)'
+    Write-Output 'Sorapods routing log check (read-only)'
     Write-Output 'Log file could not be read. Check that the file exists and is accessible.'
     exit 2
 }
@@ -119,7 +119,7 @@ catch {
 foreach ($line in $lines) {
     $m = [regex]::Match($line, '(?:^|\s)routing:\s*(.+)$')
     if (-not $m.Success) {
-        if ($line -match '=== ntpodsd start ===' -or
+        if ($line -match '=== sorapodsd start ===' -or
             $line -match 'shutdown: releasing AAP driver handle' -or
             $line -match 'cmd received: Shutdown' -or
             $line -match 'run_receiver: disconnect requested' -or
@@ -269,7 +269,7 @@ if ($SessionsBoth -gt 0) {
     $sameSession = 'yes'
 }
 
-Write-Output 'NTPods routing log check (read-only)'
+Write-Output 'Sorapods routing log check (read-only)'
 Write-Output ('Lines scanned: {0}' -f $lines.Count)
 Write-Output ('routing lines: {0}; routing events: {1}' -f $Counts['Total'], $knownEvents)
 Write-Output ('  SDP enabled=true: {0}; enabled=false: {1}' -f $Counts['SdpEnabledTrue'], $Counts['SdpEnabledFalse'])

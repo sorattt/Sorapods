@@ -9,9 +9,9 @@ $service = 'AirPodsBridgeService'
 $log = Join-Path $dist 'routing-install.log'
 $backup = Join-Path $dist ('backup-' + (Get-Date -Format 'yyyyMMdd-HHmmss'))
 $bridge = Join-Path $dist 'bridge\AirPodsBridge.Service.exe'
-$ui = Join-Path $dist 'app\ntpods-winui.exe'
-$daemon = Join-Path $dist 'app\ntpodsd.exe'
-$files = @('app\ntpods-winui.exe','app\ntpods-winui.dll','app\ntpods-winui.pdb','app\resources.pri','app\ntpodsd.exe',
+$ui = Join-Path $dist 'app\sorapods-winui.exe'
+$daemon = Join-Path $dist 'app\sorapodsd.exe'
+$files = @('app\sorapods-winui.exe','app\sorapods-winui.dll','app\sorapods-winui.pdb','app\resources.pri','app\sorapodsd.exe',
     'bridge\AirPodsBridge.Service.exe','bridge\AirPodsBridge.Service.dll','bridge\AirPodsBridge.Service.pdb')
 
 function Write-UpdateStatus([string]$Message) {
@@ -19,15 +19,15 @@ function Write-UpdateStatus([string]$Message) {
 }
 
 function Stop-ProjectClients {
-    foreach ($process in Get-Process -Name ntpods-winui -ErrorAction SilentlyContinue) {
+    foreach ($process in Get-Process -Name sorapods-winui -ErrorAction SilentlyContinue) {
         if ($process.Path -eq $ui) {
             Stop-Process -InputObject $process -Force
-            if (!$process.WaitForExit(4000)) { throw 'NTPods UI still running' }
+            if (!$process.WaitForExit(4000)) { throw 'Sorapods UI still running' }
         }
     }
-    foreach ($process in Get-Process -Name ntpodsd -ErrorAction SilentlyContinue) {
+    foreach ($process in Get-Process -Name sorapodsd -ErrorAction SilentlyContinue) {
         if ($process.Path -ne $daemon) { continue }
-        $pipe = [IO.Pipes.NamedPipeClientStream]::new('.', 'NTPods-cmds', [IO.Pipes.PipeDirection]::Out)
+        $pipe = [IO.Pipes.NamedPipeClientStream]::new('.', 'Sorapods-cmds', [IO.Pipes.PipeDirection]::Out)
         try {
             $pipe.Connect(800)
             $data = [Text.Encoding]::UTF8.GetBytes('{"cmd":"shutdown"}' + "`n")
@@ -36,7 +36,7 @@ function Stop-ProjectClients {
         finally { $pipe.Dispose() }
         if (!$process.WaitForExit(2500)) {
             Stop-Process -InputObject $process -Force
-            if (!$process.WaitForExit(4000)) { throw 'NTPods daemon still running' }
+            if (!$process.WaitForExit(4000)) { throw 'Sorapods daemon still running' }
         }
     }
 }

@@ -1,0 +1,281 @@
+<?xml version="1.0" encoding="utf-8"?>
+<root>
+  <!--
+    简体中文 UI strings for the Sorapods WinUI client (default language of this build).
+    Mirrors Strings/en-US/Resources.resw key-for-key; keep the two in sync.
+  -->
+  <xsd:schema id="root" xmlns="" xmlns:xsd="http://www.w3.org/2001/XMLSchema" xmlns:msdata="urn:schemas-microsoft-com:xml-msdata">
+    <xsd:import namespace="http://www.w3.org/XML/1998/namespace" />
+    <xsd:element name="root" msdata:IsDataSet="true">
+      <xsd:complexType>
+        <xsd:choice maxOccurs="unbounded">
+          <xsd:element name="metadata">
+            <xsd:complexType>
+              <xsd:sequence>
+                <xsd:element name="value" type="xsd:string" minOccurs="0" />
+              </xsd:sequence>
+              <xsd:attribute name="name" use="required" type="xsd:string" />
+              <xsd:attribute name="type" type="xsd:string" />
+              <xsd:attribute name="mimetype" type="xsd:string" />
+              <xsd:attribute ref="xml:space" />
+            </xsd:complexType>
+          </xsd:element>
+          <xsd:element name="assembly">
+            <xsd:complexType>
+              <xsd:attribute name="alias" type="xsd:string" />
+              <xsd:attribute name="name" type="xsd:string" />
+            </xsd:complexType>
+          </xsd:element>
+          <xsd:element name="data">
+            <xsd:complexType>
+              <xsd:sequence>
+                <xsd:element name="value" type="xsd:string" minOccurs="0" msdata:Ordinal="1" />
+                <xsd:element name="comment" type="xsd:string" minOccurs="0" msdata:Ordinal="2" />
+              </xsd:sequence>
+              <xsd:attribute name="name" type="xsd:string" use="required" msdata:Ordinal="1" />
+              <xsd:attribute name="type" type="xsd:string" msdata:Ordinal="3" />
+              <xsd:attribute name="mimetype" type="xsd:string" msdata:Ordinal="4" />
+              <xsd:attribute ref="xml:space" />
+            </xsd:complexType>
+          </xsd:element>
+          <xsd:element name="resheader">
+            <xsd:complexType>
+              <xsd:sequence>
+                <xsd:element name="value" type="xsd:string" minOccurs="0" msdata:Ordinal="1" />
+              </xsd:sequence>
+              <xsd:attribute name="name" type="xsd:string" use="required" />
+            </xsd:complexType>
+          </xsd:element>
+        </xsd:choice>
+      </xsd:complexType>
+    </xsd:element>
+  </xsd:schema>
+  <resheader name="resmimetype">
+    <value>text/microsoft-resx</value>
+  </resheader>
+  <resheader name="version">
+    <value>2.0</value>
+  </resheader>
+  <resheader name="reader">
+    <value>System.Resources.ResXResourceReader, System.Windows.Forms, Version=4.0.0.0, Culture=neutral, PublicKeyToken=b77a5c561934e089</value>
+  </resheader>
+  <resheader name="writer">
+    <value>System.Resources.ResXResourceWriter, System.Windows.Forms, Version=4.0.0.0, Culture=neutral, PublicKeyToken=b77a5c561934e089</value>
+  </resheader>
+
+  <!-- ===== MainWindow ===== -->
+  <data name="NavDevicesHeader.Content" xml:space="preserve"><value>设备</value></data>
+
+  <!-- ===== DeviceHeader ===== -->
+  <data name="HeaderConnectBtn.Content" xml:space="preserve"><value>连接</value></data>
+  <data name="HeaderDisconnectBtn.Text" xml:space="preserve"><value>断开连接</value></data>
+  <data name="HeaderRepairBtn.Text" xml:space="preserve"><value>修复连接</value></data>
+
+  <!-- ===== BatteryCard ===== -->
+  <data name="BatteryTitle.Text" xml:space="preserve"><value>电量</value></data>
+  <data name="BatteryLeftLabel.Text" xml:space="preserve"><value>左耳</value></data>
+  <data name="BatteryRightLabel.Text" xml:space="preserve"><value>右耳</value></data>
+  <data name="BatteryCaseLabel.Text" xml:space="preserve"><value>充电盒</value></data>
+  <!-- 充电盒电量来源说明（BatteryCard，代码渲染）。 -->
+  <data name="BatteryCaseSrc_Aap" xml:space="preserve"><value>直报 · {0}</value></data>
+  <data name="BatteryCaseSrc_AapNoTime" xml:space="preserve"><value>直报</value></data>
+  <data name="BatteryCaseSrc_Ble" xml:space="preserve"><value>估算</value></data>
+  <data name="BatteryCaseSrc_Cached" xml:space="preserve"><value>上次读数 · {0}</value></data>
+  <data name="BatteryCaseSrc_CachedNoTime" xml:space="preserve"><value>上次读数</value></data>
+
+  <!-- ===== VolumeCard ===== -->
+  <data name="VolumeTitle.Text" xml:space="preserve"><value>音量</value></data>
+  <data name="MuteToggle.Content" xml:space="preserve"><value>静音</value></data>
+  <data name="Toggle_On" xml:space="preserve"><value>开</value></data>
+  <data name="Toggle_Off" xml:space="preserve"><value>关</value></data>
+
+  <!-- ===== AdaptiveNoiseCard ===== -->
+  <data name="AdaptiveNoiseTitle.Text" xml:space="preserve"><value>自适应降噪</value></data>
+  <data name="AdaptiveNoiseSubtitle.Text" xml:space="preserve"><value>仅影响自适应模式。</value></data>
+  <data name="NoiseLowBtn.Content" xml:space="preserve"><value>低</value></data>
+  <data name="NoiseMidBtn.Content" xml:space="preserve"><value>中</value></data>
+  <data name="NoiseHighBtn.Content" xml:space="preserve"><value>高</value></data>
+
+  <!-- ===== NoiseControlCard ===== -->
+  <data name="NoiseControlTitle.Text" xml:space="preserve"><value>降噪控制</value></data>
+  <data name="AncOffRadio.Content" xml:space="preserve"><value>关闭</value></data>
+  <data name="AncNcRadio.Content" xml:space="preserve"><value>主动降噪</value></data>
+  <data name="AncTransparencyRadio.Content" xml:space="preserve"><value>通透模式</value></data>
+  <data name="AncAdaptiveRadio.Content" xml:space="preserve"><value>自适应</value></data>
+
+  <!-- ===== FeaturesCard ===== -->
+  <data name="FeaturesTitle.Text" xml:space="preserve"><value>功能</value></data>
+  <data name="FeatureCaSwitch.Header" xml:space="preserve"><value>对话感知</value></data>
+  <data name="FeatureAvSwitch.Header" xml:space="preserve"><value>自适应音量</value></data>
+  <data name="FeatureAllowOffSwitch.Header" xml:space="preserve"><value>允许“关闭”模式</value></data>
+
+  <!-- ===== MicCard ===== -->
+  <data name="MicTitle.Text" xml:space="preserve"><value>高清麦克风</value></data>
+  <data name="MicAutoSwitch.Header" xml:space="preserve"><value>应用录音时自动使用</value></data>
+  <data name="MicEnableBtn.Content" xml:space="preserve"><value>使用麦克风</value></data>
+
+  <!-- ===== HearingAidCard ===== -->
+  <data name="HearingAidTitle.Text" xml:space="preserve"><value>助听辅助</value></data>
+  <data name="HearingAidSubtitle.Text" xml:space="preserve"><value>通过 AirPods 放大周围的声音（Pro 3）。</value></data>
+  <data name="HearingAidWarning.Title" xml:space="preserve"><value>实验性功能</value></data>
+  <data name="HearingAidWarning.Message" xml:space="preserve"><value>未经过听力图校准的放大可能产生啸叫——请保持在舒适的音量。</value></data>
+  <data name="HearingAidSwitch.Header" xml:space="preserve"><value>助听器</value></data>
+  <data name="HearingAidAmp.Header" xml:space="preserve"><value>放大强度</value></data>
+  <data name="HearingAidBalance.Header" xml:space="preserve"><value>平衡（左 / 右）</value></data>
+  <data name="HearingAidConvBoost.Header" xml:space="preserve"><value>对话增强</value></data>
+  <data name="HearingAidAudiogram.Header" xml:space="preserve"><value>听力图——各频率听力损失（dB HL）</value></data>
+  <data name="HearingAidTone.Header" xml:space="preserve"><value>音调</value></data>
+
+  <!-- ===== HeartRateCard ===== -->
+  <data name="HeartRateTitle.Text" xml:space="preserve"><value>心率</value></data>
+  <data name="HeartRateSubtitle.Text" xml:space="preserve"><value>AirPods Pro 3。开启时会额外耗电。</value></data>
+  <data name="HeartRateSwitch.Header" xml:space="preserve"><value>监测心率</value></data>
+  <data name="HeartRateBpmLabel.Text" xml:space="preserve"><value>次/分</value></data>
+  <data name="HeartRateGraphStats" xml:space="preserve"><value>最近 {0} 次读数 · 最低 {1} · 平均 {2} · 最高 {3} 次/分</value></data>
+  <data name="HeartRateGraphEmpty" xml:space="preserve"><value>暂无读数</value></data>
+  <data name="HeartRateGraphPoint" xml:space="preserve"><value>{0} 次/分 · {1} 秒前</value></data>
+  <data name="HeartRateHistory.Header" xml:space="preserve"><value>读数</value></data>
+  <data name="HeartRateHistoryLive" xml:space="preserve"><value>实时——最近一分钟</value></data>
+  <data name="HeartRateHistorySession" xml:space="preserve"><value>{0:g} · {1} 分钟 · 平均 {2} 次/分</value></data>
+  <data name="HeartRateSessionStats" xml:space="preserve"><value>{0} 次读数 · 最低 {1} · 平均 {2} · 最高 {3} 次/分</value></data>
+  <data name="HeartRateGraphPointAt" xml:space="preserve"><value>{0} 次/分 · {1:HH:mm:ss}</value></data>
+
+  <!-- ===== SettingsPage ===== -->
+  <data name="SettingsTitle.Text" xml:space="preserve"><value>设置</value></data>
+  <data name="SettingsAppearance.Text" xml:space="preserve"><value>外观</value></data>
+  <data name="SettingsTheme.Text" xml:space="preserve"><value>主题</value></data>
+  <data name="ThemeSystemRadio.Content" xml:space="preserve"><value>跟随系统</value></data>
+  <data name="ThemeLightRadio.Content" xml:space="preserve"><value>浅色</value></data>
+  <data name="ThemeDarkRadio.Content" xml:space="preserve"><value>深色</value></data>
+  <data name="SettingsLanguage.Text" xml:space="preserve"><value>语言</value></data>
+  <data name="SettingsLanguageHint.Text" xml:space="preserve"><value>覆盖应用的显示语言——立即生效。</value></data>
+  <data name="LangSystem.Content" xml:space="preserve"><value>跟随系统</value></data>
+  <data name="SettingsLanguageRestart.Title" xml:space="preserve"><value>重启后生效</value></data>
+  <data name="SettingsLanguageRestart.Message" xml:space="preserve"><value>下次打开 Sorapods 时语言将完全切换。</value></data>
+  <data name="SettingsDefaultFrontend.Text" xml:space="preserve"><value>默认前端</value></data>
+  <data name="SettingsDefaultFrontendHint.Text" xml:space="preserve"><value>选择下次托盘“打开应用”时启动的界面。</value></data>
+  <data name="SettingsRefreshBtn.Content" xml:space="preserve"><value>刷新状态</value></data>
+  <data name="SettingsSwitchUiBtn.Content" xml:space="preserve"><value>将默认界面切换为 iced</value></data>
+  <data name="SettingsExperimental.Text" xml:space="preserve"><value>实验性功能</value></data>
+  <data name="SettingsStartup.Text" xml:space="preserve"><value>启动</value></data>
+  <data name="SettingsStartupToggle.Header" xml:space="preserve"><value>开机时启动 Sorapods</value></data>
+  <data name="SettingsHrWarning.Title" xml:space="preserve"><value>实验性功能</value></data>
+  <data name="SettingsHrWarning.Message" xml:space="preserve"><value>这些功能为实验性功能，可能不稳定。</value></data>
+  <data name="SettingsHrToggle.Header" xml:space="preserve"><value>显示实验性功能</value></data>
+  <data name="SettingsDeviceInfo.Text" xml:space="preserve"><value>设备信息</value></data>
+  <data name="DeviceInfoModel.Text" xml:space="preserve"><value>型号</value></data>
+  <data name="DeviceInfoFirmware.Text" xml:space="preserve"><value>固件</value></data>
+  <data name="DeviceInfoSerial.Text" xml:space="preserve"><value>序列号</value></data>
+  <data name="ConnectPrompt_Nearby" xml:space="preserve"><value>附近有 AirPods</value></data>
+  <data name="ConnectPrompt_Connect" xml:space="preserve"><value>连接</value></data>
+  <data name="ConnectPrompt_Dismiss" xml:space="preserve"><value>暂不</value></data>
+  <data name="Overlay_CaseOpened" xml:space="preserve"><value>充电盒已打开</value></data>
+  <data name="Overlay_CaseClosed" xml:space="preserve"><value>充电盒已合上</value></data>
+  <data name="Overlay_BatteryLow" xml:space="preserve"><value>电量低——</value></data>
+  <data name="Overlay_CaseBatteryLow" xml:space="preserve"><value>充电盒电量低——</value></data>
+  <data name="Overlay_RenamedTo" xml:space="preserve"><value>已重命名为</value></data>
+  <data name="Rename_WindowsNoticeTitle" xml:space="preserve"><value>名称已更新</value></data>
+  <data name="Rename_WindowsNoticeBody" xml:space="preserve"><value>在 Windows 中，新名称需断开并重新连接 AirPods 后才会显示。</value></data>
+  <data name="Battery_LeftShort" xml:space="preserve"><value>左</value></data>
+  <data name="Battery_RightShort" xml:space="preserve"><value>右</value></data>
+  <data name="Battery_CaseShort" xml:space="preserve"><value>充电盒</value></data>
+  <data name="Overlay_InCase" xml:space="preserve"><value>AirPod 在充电盒中</value></data>
+  <data name="Overlay_HrOn" xml:space="preserve"><value>心率监测已开启</value></data>
+  <data name="Overlay_HrOff" xml:space="preserve"><value>心率监测已关闭</value></data>
+  <data name="Overlay_MicOn" xml:space="preserve"><value>高清麦克风已开启</value></data>
+  <data name="Overlay_MicInUse" xml:space="preserve"><value>麦克风使用中——高清已开启</value></data>
+  <data name="Overlay_MicReleasing" xml:space="preserve"><value>麦克风已释放——正在恢复立体声…</value></data>
+  <data name="Overlay_StereoRestored" xml:space="preserve"><value>立体声已恢复</value></data>
+  <data name="SettingsAbout.Text" xml:space="preserve"><value>关于</value></data>
+  <data name="SettingsAppDesc.Text" xml:space="preserve"><value>Sorapods——sorapodsd 的原生 Windows 客户端</value></data>
+
+  <!-- ===== IslandView ===== -->
+  <data name="IslandCaseLabel.Text" xml:space="preserve"><value>充电盒</value></data>
+
+  <!-- ===== Runtime strings (fetched from code via Localize.Get) ===== -->
+  <data name="Status_Connected" xml:space="preserve"><value>已连接</value></data>
+  <data name="Status_Disconnected" xml:space="preserve"><value>已断开</value></data>
+  <data name="Status_Connecting" xml:space="preserve"><value>正在连接…</value></data>
+  <data name="Status_WaitingForDaemon" xml:space="preserve"><value>正在等待守护进程…</value></data>
+
+  <data name="Volume_Muted" xml:space="preserve"><value>已静音</value></data>
+  <data name="Action_Mute" xml:space="preserve"><value>静音</value></data>
+  <data name="Action_Unmute" xml:space="preserve"><value>取消静音</value></data>
+  <data name="Action_Open" xml:space="preserve"><value>打开</value></data>
+  <data name="Action_Quit" xml:space="preserve"><value>退出</value></data>
+  <data name="Action_Connect" xml:space="preserve"><value>连接</value></data>
+
+  <data name="Mic_Recording" xml:space="preserve"><value>使用中——正在以高音质录音</value></data>
+  <data name="Mic_Idle" xml:space="preserve"><value>未使用</value></data>
+  <data name="Mic_NeedsNewerWindows" xml:space="preserve"><value>需要 Windows 10 2004 或更新版本。AirPods 的普通蓝牙麦克风仍可使用。</value></data>
+  <data name="Mic_NotLoaded" xml:space="preserve"><value>未加载 Sorapods 麦克风驱动。请重新安装 Sorapods，然后重启。</value></data>
+
+  <data name="Anc_Off" xml:space="preserve"><value>关闭</value></data>
+  <data name="Anc_NoiseCancellation" xml:space="preserve"><value>主动降噪</value></data>
+  <data name="Anc_Transparency" xml:space="preserve"><value>通透模式</value></data>
+  <data name="Anc_Adaptive" xml:space="preserve"><value>自适应</value></data>
+
+  <data name="Tray_NoiseControl" xml:space="preserve"><value>降噪控制</value></data>
+  <data name="Tray_NoBatteryData" xml:space="preserve"><value>无电量数据</value></data>
+  <data name="Tray_CaseShort" xml:space="preserve"><value>充电盒</value></data>
+
+  <data name="Island_DefaultName" xml:space="preserve"><value>AirPods</value></data>
+
+  <data name="ConnectPrompt_Title" xml:space="preserve"><value>连接 {0}？</value></data>
+  <data name="ConnectPrompt_Message" xml:space="preserve"><value>附近发现设备——点击“连接”开始会话。</value></data>
+
+  <data name="Settings_DefaultUiChanged_Title" xml:space="preserve"><value>默认界面已更改</value></data>
+  <data name="Settings_DefaultUiChanged_Message" xml:space="preserve"><value>下次打开 Sorapods 时将默认使用 iced 界面。</value></data>
+
+  <!-- ===== MultipointCard ===== -->
+  <data name="MultipointTitle.Text" xml:space="preserve"><value>共享设备</value></data>
+  <data name="Multipoint_OnlyThisPc" xml:space="preserve"><value>仅本机已连接</value></data>
+  <data name="Multipoint_Shared" xml:space="preserve"><value>与另外 {0} 台设备共享</value></data>
+  <data name="Multipoint_ThisPc" xml:space="preserve"><value>本机</value></data>
+  <data name="Multipoint_Hint" xml:space="preserve"><value>AirPods 可同时保持两个连接。当其他设备播放音频时，可能会从本机抢占。</value></data>
+
+  <!-- ===== Restore audio ===== -->
+  <data name="HeaderRebuildAudioBtn.Text" xml:space="preserve"><value>恢复音频</value></data>
+  <data name="HeaderRebuildAudioBtn.Tip" xml:space="preserve"><value>关闭再开启 AirPods 的音频服务——相当于“断开连接”再“连接”的一键版。适用于声音中断但一切看起来仍已连接的情况。</value></data>
+
+  <!-- ===== Stereo Lock ===== -->
+  <data name="StereoLockTitle.Text" xml:space="preserve"><value>立体声锁定</value></data>
+  <data name="StereoLockSwitch.Header" xml:space="preserve"><value>锁定立体声模式（禁用免提防糊音）</value></data>
+  <data name="StereoLockHint.Text" xml:space="preserve"><value>开启后禁用 Windows 免提 HFP，彻底防止游戏/语音时音质变单声道电话音；需使用耳机麦克风通话时可临时关闭。</value></data>
+  <data name="Tray_StereoLock" xml:space="preserve"><value>立体声锁定</value></data>
+
+  <!-- ===== Bridge service status ===== -->
+  <data name="Bridge_Starting_Title" xml:space="preserve"><value>正在启动音频桥接…</value></data>
+  <data name="Bridge_Starting_Message" xml:space="preserve"><value>正在建立 AirPods 原生音频桥接，完成前播放可能受限。</value></data>
+  <data name="Bridge_NativeGuard_Title" xml:space="preserve"><value>已自动回退到原生蓝牙驱动（安全保护）</value></data>
+  <data name="Bridge_NativeGuard_Message" xml:space="preserve"><value>桥接服务在 10 分钟内连续异常 3 次，已自动交还原生蓝牙驱动保障正常使用。可点击右侧重试接管。</value></data>
+  <data name="Bridge_Unsupported_Title" xml:space="preserve"><value>当前环境不支持桥接</value></data>
+  <data name="Bridge_Unsupported_Message" xml:space="preserve"><value>此蓝牙适配器或 Windows 版本不支持原生桥接，仅可使用系统默认音频通道。</value></data>
+  <data name="Bridge_Offline_Title" xml:space="preserve"><value>桥接服务未运行</value></data>
+  <data name="Bridge_Offline_Message" xml:space="preserve"><value>AirPodsBridge 后台服务未启动（降噪控制与精确电量不可用）。请以管理员身份运行 scripts\install-service.ps1 启动服务。</value></data>
+  <data name="Bridge_Unknown_Title" xml:space="preserve"><value>桥接状态未知</value></data>
+  <data name="Bridge_Unknown_Message" xml:space="preserve"><value>桥接服务报告了无法识别的状态。</value></data>
+  <data name="Bridge_Retry" xml:space="preserve"><value>重试接管</value></data>
+
+  <!-- ===== Quick switching & global hotkey ===== -->
+  <data name="SettingsSwitching.Text" xml:space="preserve"><value>快速切换与快捷键</value></data>
+  <data name="SettingsGlobalHotkeyToggle.Header" xml:space="preserve"><value>全局快捷键 Ctrl+Alt+A（一键连接 / 断开）</value></data>
+  <data name="SettingsGlobalHotkeyHint.Text" xml:space="preserve"><value>在任意窗口按下 Ctrl+Alt+A 即可立刻拉回 AirPods 到电脑，或断开释放给手机。</value></data>
+  <data name="SettingsGlobalHotkeyConflict.Text" xml:space="preserve"><value>Ctrl+Alt+A 已被其他程序占用，暂时无法注册。</value></data>
+  <data name="SettingsPlaybackAutoSwitchToggle.Header" xml:space="preserve"><value>电脑播放声音时自动拉回耳机</value></data>
+  <data name="SettingsPlaybackAutoSwitchHint.Text" xml:space="preserve"><value>电脑开始播放音乐或视频且耳机在附近佩戴时，尝试切换回电脑；电脑静音时绝不抢手机，暂停后电脑也不会主动断开。</value></data>
+  <data name="SettingsExperimentalRoutingToggle.Header" xml:space="preserve"><value>与 iPhone 自动切换（实验性）</value></data>
+  <data name="SettingsExperimentalRoutingHint.Text" xml:space="preserve"><value>临时向附近蓝牙设备发布 Apple 设备信息。若已连接，请将耳机放回盒中再取出。尝试保持双连接：任一设备播放音乐或视频时尝试切换，电脑暂停后不会主动断开。</value></data>
+
+  <!-- ===== Audio & wearing experience ===== -->
+  <data name="SettingsAudioExperience.Text" xml:space="preserve"><value>音频与佩戴体验</value></data>
+  <data name="SettingsEarDetectionToggle.Header" xml:space="preserve"><value>入耳检测（摘下自动暂停、戴回自动继续）</value></data>
+  <data name="SettingsEarDetectionHint.Text" xml:space="preserve"><value>摘下任意一只耳机时自动暂停当前媒体播放，两只戴回后自动恢复（支持接入 Windows 媒体控制的浏览器与播放器）。</value></data>
+  <data name="SettingsLowLatencyToggle.Header" xml:space="preserve"><value>低延迟游戏模式（强制 SBC 编码）</value></data>
+  <data name="SettingsLowLatencyHint.Text" xml:space="preserve"><value>开启后通过桥接层屏蔽高缓冲 AAC、强制协商低延迟 SBC（延迟可降约 80–120 ms，音质略逊于 AAC）；切换时耳机将自动重连约 2 秒生效。</value></data>
+  <data name="Overlay_LowLatencyOn" xml:space="preserve"><value>已开启低延迟模式 (SBC)，正在重连…</value></data>
+  <data name="Overlay_LowLatencyOff" xml:space="preserve"><value>已恢复高音质模式 (AAC)，正在重连…</value></data>
+  <data name="Overlay_LowLatencyPendingOn" xml:space="preserve"><value>已保存低延迟模式 (SBC)，重连耳机后生效</value></data>
+  <data name="Overlay_LowLatencyPendingOff" xml:space="preserve"><value>已保存高音质模式 (AAC)，重连耳机后生效</value></data>
+  <data name="BatteryHeadphoneLabel.Text" xml:space="preserve"><value>头戴耳机</value></data>
+</root>

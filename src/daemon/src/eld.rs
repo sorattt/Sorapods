@@ -2,7 +2,7 @@
 //! (`build.rs`, `eld_shim.c`, `vendor/ffmpeg`, the `cc` build dependency).
 //!
 //! Pure-Rust stub: the AirPods Pro 1 (H1) does not expose the AAP 0x58 stereo-mic
-//! uplink, and the `NTPodsMic.sys` virtual microphone is gone, so there is no
+//! uplink, and the `SorapodsMic.sys` virtual microphone is gone, so there is no
 //! hi-res uplink to decode. `Decoder::new()` still returns a decoder (so the
 //! receive loop's `decoder.is_none()` bookkeeping runs unchanged), but `decode`
 //! always yields no PCM. No FFmpeg, no C shim, no linking.

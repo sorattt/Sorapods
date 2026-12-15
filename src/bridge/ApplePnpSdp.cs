@@ -5,7 +5,7 @@ namespace AirPodsBridge.Service;
 /// <summary>
 /// Publishes the temporary Apple PnP Information (DID 1.3, vendor 0x004C) SDP record on the local
 /// Bluetooth radio while shared routing is persisted and no daemon client has taken ownership yet.
-/// Prevents Windows from auto-connecting AirPods during boot or service restart before ntpodsd
+/// Prevents Windows from auto-connecting AirPods during boot or service restart before sorapodsd
 /// launches, which otherwise causes AirPods to cache Windows as a non-Apple single-host peer.
 /// </summary>
 internal sealed class ApplePnpSdp : IDisposable

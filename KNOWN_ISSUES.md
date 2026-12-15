@@ -1,4 +1,4 @@
-# NTPods 已知问题与验收清单
+# Sorapods 已知问题与验收清单
 
 检查日期为 2026-12-15。主要使用场景是 Windows 电脑与 iPhone 共用 AirPods Pro 一代，电脑持续播放游戏声音。本文记录检查时的行为，**以下 8 项均已完成代码修复与单元测试回归（2026-12-15），真机复测待执行**。
 
@@ -123,7 +123,7 @@
 
 **2026-12-15 修复记录**　`BatteryCard.xaml` / `BatteryCard.xaml.cs` 新增 `HeadphonePanel` 及 `IsHeadphoneOnly(Battery)` 判断：仅上报头戴耳机电量（`Headphone <= 100` 且左右耳均缺失）时隐藏三列耳机视图、显示头戴耳机电量条/百分比/充电闪电标记与型号主图；入耳式型号保持原三列及 `CaseSourceText` 逻辑不变。WinUI Release x64 0 警告 0 错误构建通过，AirPods Max 真机视觉效果待复测。
 
-相关代码见 [导航栏摘要](src/winui/NTPods.WinUI/MainWindow.xaml.cs#L196) 和 [设备页电量卡](src/winui/NTPods.WinUI/Controls/BatteryCard.xaml.cs#L36)。
+相关代码见 [导航栏摘要](src/winui/Sorapods.WinUI/MainWindow.xaml.cs#L196) 和 [设备页电量卡](src/winui/Sorapods.WinUI/Controls/BatteryCard.xaml.cs#L36)。
 
 ## 短暂断声仍需单独验证
 

@@ -1,7 +1,7 @@
-//! Writer for the virtual microphone — **safe stub**, the `NTPodsMic.sys` kernel
+//! Writer for the virtual microphone — **safe stub**, the `SorapodsMic.sys` kernel
 //! virtual-mic driver is no longer used.
 //!
-//! The old implementation opened the driver control device `\\.\NTPodsMic` and
+//! The old implementation opened the driver control device `\\.\SorapodsMic` and
 //! pushed PCM through `DeviceIoControl`. With the kernel driver gone there is no
 //! such device: every method here is a harmless no-op and `is_open()` always
 //! returns `false`, so `Snapshot.mic_available` reports `false` and the UI greys

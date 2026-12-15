@@ -1,6 +1,6 @@
 # Build outputs
 dist/
-/NTPods.exe
+/Sorapods.exe
 **/bin/
 **/obj/
 **/target/
