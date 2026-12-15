@@ -1,6 +1,19 @@
-# NTPods for Windows
+# Sorapods
 
-本项目让 Windows 10/11 x64 使用 AirPods 的电量显示、降噪及通透控制、入耳暂停和播放触发连接。主要目标硬件是 Intel AX211 与 AirPods Pro 一代（H1）。不同型号的麦克风和听力功能有差异。
+Sorapods 是 Windows 10/11 x64 的 AirPods 托盘助手。你可以查看左右耳和充电仓电量，切换降噪与通透模式，摘下耳机时自动暂停，或在电脑开始播放时自动连接。与 iPhone 自动切换仍属实验功能，默认关闭。
+
+主要适配 Intel AX211 和第一代 AirPods Pro（H1）。其他蓝牙适配器及耳机型号的兼容性尚未确认。程序和服务沿用 NTPods 与 AirPodsBridge 名称。
+
+## 下载与首次安装
+
+> 桥接服务会接管蓝牙适配器，安装和恢复时可能中断蓝牙键鼠。请先准备有线输入设备，并阅读[安装与回滚说明](ARCHITECTURE.md)。
+
+1. 从 [Releases](https://github.com/sorattt/Sorapods/releases/latest) 下载名称以 `win-x64.zip` 结尾的发布包。完整解压到固定目录，保留 `dist` 和 `scripts`。服务注册后请勿移动目录。
+2. 在解压后的 `NTPods.exe` 所在目录打开管理员 PowerShell，运行 `.\scripts\install-usbip.ps1`。脚本会联网下载并校验 usbip-win2。安装完成后重启电脑。
+3. 回到同一目录，以管理员身份打开 PowerShell，运行 `.\scripts\install-service.ps1` 安装并启动桥接服务。
+4. 在 Windows 蓝牙设置中配对 AirPods，双击 `NTPods.exe` 并确认管理员提示。关闭窗口后可从托盘重新打开。在「设置 → 快速切换与快捷键」中可启用 `Ctrl+Alt+A` 切换连接。
+
+如需交还蓝牙适配器，请在同一目录用管理员 PowerShell 运行 `.\scripts\restore-native.ps1`。
 
 ## 使用与维护
 
@@ -372,3 +385,7 @@ Get-Content "$env:LOCALAPPDATA\NTPods\daemon.log" -Tail 150 -Wait | Select-Strin
 - 2026-12-14　通过 46 项常规测试和 1 项本机 SDP 发布撤销测试。运行 `cargo test --locked --manifest-path src/daemon/Cargo.toml -- --include-ignored` 会短暂发布上述设备信息。已完成 Release 构建并更新 `dist/app` 中的守护进程和 WinUI，验证守护进程文件哈希一致、五份本地化 XML 可解析。WinUI 构建仍有原有的 `IslandView.xaml.cs:59` 可空性警告。未更换桥接服务或启动器，未实测耳机与手机。
 - 2026-12-14　独立复核后恢复单机播放的音频探测与故障恢复。允许匹配的音源事件补充尚未确认的主机表，单凭 `01` 状态不会暂停电脑。已增加对应回归测试。发现已有 `bridge-staging` 服务包，保留原样。
 - 2026-12-14　最终 48 项测试全部通过（含 1 项本机 SDP 测试），重新发布并核对 Release 守护进程。加入 [只读日志检查脚本](scripts/check-routing.ps1)，用 8 组模拟日志复核分类与脱敏，实际日志结果为 `NONE`。尚未在真机上完成双向播放验证。后续任务分工和文档维护约定见 [AGENTS.md](AGENTS.md)。
+
+### 2026-12-15 · Sorapods v0.1.0
+
+补充下载、安装、托盘使用及蓝牙恢复说明，整理 Windows x64 发布包。核对启动器、前端、守护进程和桥接服务文件，守护进程测试通过 146 项、忽略 2 项。未在全新系统上安装，未复测蓝牙硬件与双设备切换。
