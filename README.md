@@ -11,7 +11,7 @@ Sorapods 是 Windows 10/11 x64 的 AirPods 托盘助手。你可以查看左右�
 > 桥接服务会接管蓝牙适配器，安装和恢复时可能中断蓝牙键鼠。请先准备有线输入设备，并阅读[安装与回滚说明](ARCHITECTURE.md)。
 
 1. 从 [Releases](https://github.com/sorattt/Sorapods/releases/latest) 下载名称以 `win-x64.zip` 结尾的发布包。完整解压到固定目录，保留 `dist` 和 `scripts`。服务注册后请勿移动目录。
-2. 双击根目录的 **`Install.cmd`** 并允许管理员权限。也可直接双击 **`Sorapods.exe`**，缺少服务时选择“是”进入安装。
+2. 如果旧安装包反复弹窗，请关闭旧安装窗口，下载新版并解压到新目录。双击根目录的 **`Install.cmd`** 并允许管理员权限。也可直接双击 **`Sorapods.exe`**，缺少服务时选择“是”进入安装。
 3. 首次安装会联网下载并校验 USBip，请按安装向导操作。安装驱动后手动重启，登录同一账号并允许继续安装。如果没有自动继续，再双击 `Install.cmd`。已有 USBip 可跳过驱动安装。新安装的桥接服务位于 `%ProgramFiles%\Sorapods`，已有服务会沿用原路径。
 4. 服务启动后会打开客户端。在 Windows 蓝牙设置中配对 AirPods。以后双击 `Sorapods.exe` 并确认管理员提示即可。请保留完整目录，单独复制 EXE 无法运行。
 
@@ -415,3 +415,7 @@ Get-Content "$env:LOCALAPPDATA\Sorapods\daemon.log" -Tail 150 -Wait | Select-Str
 ### 2026-12-16 · 一键安装与自包含启动器
 
 新增 Install.cmd、驱动安装后登录续装和服务检测。启动器及 WinUI 自带运行时。已构建两个程序，未在干净系统上实测管理员提示、重启续装和蓝牙接管。
+
+### 2026-12-16 · 修复安装窗口反复弹出
+
+改用 Windows 内置管理员角色检测，直接请求一次 PowerShell 提权，失败后停止。增加安装互斥和重启后驱动缺失保护。CMD 使用 ASCII 和 CRLF。验证范围包括脚本解析、包结构与模拟提权分支。未重装驱动或重启电脑。

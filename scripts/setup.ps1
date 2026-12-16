@@ -1,5 +1,5 @@
 ﻿#requires -Version 5.1
-param([switch]$CheckOnly)
+param([switch]$CheckOnly, [switch]$ElevationAttempted)
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 $ps = Join-Path $PSHOME 'powershell.exe'
@@ -9,10 +9,18 @@ foreach ($file in 'Install.cmd','Sorapods.exe','dist\app\sorapodsd.exe','dist\ap
     if (!(Test-Path -LiteralPath (Join-Path $root $file) -PathType Leaf)) { throw "请先完整解压 ZIP，缺少 $file" }
 }
 if ($CheckOnly) { Write-Host 'Package OK'; exit 0 }
-if (!([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole('Administrator')) {
-    Start-Process -FilePath (Join-Path $root 'Install.cmd') -Verb RunAs
-    exit 0
+$principal = [Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())
+if (!$principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+    if ($ElevationAttempted) { throw '未取得管理员权限，安装已停止。请右键 Install.cmd 选择以管理员身份运行。' }
+    $arguments = '-NoProfile -ExecutionPolicy Bypass -File "{0}" -ElevationAttempted' -f $PSCommandPath
+    $child = Start-Process -FilePath $ps -ArgumentList $arguments -Verb RunAs -Wait -PassThru
+    exit $child.ExitCode
 }
+$mutex = [Threading.Mutex]::new($false, 'Local\Sorapods.Setup')
+try { $acquired = $mutex.WaitOne(0) }
+catch [Threading.AbandonedMutexException] { $acquired = $true }
+if (!$acquired) { throw '安装程序已在运行，请勿重复启动。' }
+try {
 function Invoke-SetupStep([string]$name) {
     & $ps -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot $name)
     if ($LASTEXITCODE -ne 0) { throw "$name 执行失败，退出码 $LASTEXITCODE" }
@@ -25,6 +33,7 @@ if ((Test-Path -LiteralPath $marker) -and ((Get-Content -LiteralPath $marker -Ra
     exit 0
 }
 if (!(Test-Path -LiteralPath $driver)) {
+    if (Test-Path -LiteralPath $marker) { throw '重启后仍未检测到 USBip，已停止自动安装。请检查驱动。' }
     Invoke-SetupStep 'install-usbip.ps1'
     if (!(Test-Path -LiteralPath $driver)) { throw '未检测到 USBip，请检查安装结果。' }
     Set-Content -LiteralPath $marker -Value $boot
@@ -50,3 +59,7 @@ if (!$service) {
 if ($service.Status -eq 'Stopped') { Start-Service AirPodsBridgeService }
 $service.WaitForStatus('Running',[TimeSpan]::FromSeconds(30))
 Start-Process -FilePath $launcher -WorkingDirectory $root
+} finally {
+    $mutex.ReleaseMutex()
+    $mutex.Dispose()
+}
