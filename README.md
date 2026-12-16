@@ -2,7 +2,7 @@
 
 Sorapods 是 Windows 10/11 x64 的 AirPods 托盘助手。你可以查看左右耳和充电仓电量，切换降噪与通透模式，摘下耳机时自动暂停，或在电脑开始播放时自动连接。与 iPhone 自动切换仍属实验功能，默认关闭。
 
-主要适配 Intel AX211 和第一代 AirPods Pro（H1）。其他蓝牙适配器及耳机型号的兼容性尚未确认。启动器需要 .NET 10 x64 运行时，桥接服务仍使用 AirPodsBridge 名称。
+主要适配 Intel AX211 和第一代 AirPods Pro（H1）。其他蓝牙适配器及耳机型号的兼容性尚未确认。发布包自带 .NET 10 x64 运行时，桥接服务仍使用 AirPodsBridge 名称。
 
 ## 下载与首次安装
 
@@ -11,9 +11,9 @@ Sorapods 是 Windows 10/11 x64 的 AirPods 托盘助手。你可以查看左右�
 > 桥接服务会接管蓝牙适配器，安装和恢复时可能中断蓝牙键鼠。请先准备有线输入设备，并阅读[安装与回滚说明](ARCHITECTURE.md)。
 
 1. 从 [Releases](https://github.com/sorattt/Sorapods/releases/latest) 下载名称以 `win-x64.zip` 结尾的发布包。完整解压到固定目录，保留 `dist` 和 `scripts`。服务注册后请勿移动目录。
-2. 在解压后的 `Sorapods.exe` 所在目录打开管理员 PowerShell，运行 `.\scripts\install-usbip.ps1`。脚本会联网下载并校验 usbip-win2。安装完成后重启电脑。
-3. 回到同一目录，以管理员身份打开 PowerShell，运行 `.\scripts\install-service.ps1` 安装并启动桥接服务。
-4. 在 Windows 蓝牙设置中配对 AirPods，双击 `Sorapods.exe` 并确认管理员提示。关闭窗口后可从托盘重新打开。在「设置 → 快速切换与快捷键」中可启用 `Ctrl+Alt+A` 切换连接。
+2. 双击根目录的 **`Install.cmd`** 并允许管理员权限。也可直接双击 **`Sorapods.exe`**，缺少服务时选择“是”进入安装。
+3. 首次安装会联网下载并校验 USBip，请按安装向导操作。安装驱动后手动重启，登录同一账号并允许继续安装。如果没有自动继续，再双击 `Install.cmd`。已有 USBip 可跳过驱动安装。新安装的桥接服务位于 `%ProgramFiles%\Sorapods`，已有服务会沿用原路径。
+4. 服务启动后会打开客户端。在 Windows 蓝牙设置中配对 AirPods。以后双击 `Sorapods.exe` 并确认管理员提示即可。请保留完整目录，单独复制 EXE 无法运行。
 
 如需交还蓝牙适配器，请在同一目录用管理员 PowerShell 运行 `.\scripts\restore-native.ps1`。
 
@@ -410,3 +410,8 @@ Get-Content "$env:LOCALAPPDATA\Sorapods\daemon.log" -Tail 150 -Wait | Select-Str
 ### 2026-12-16 · 修复 Windows 资源管理器显示空压缩包
 
 重新打包 v0.1.0，去掉 ZIP 条目开头的 `./`，保持文件内容与下载地址不变。如旧包显示为空，请重新下载。Windows Shell 枚举结果从 0 项恢复到 6 个顶层项目，PowerShell 成功解压 563 个文件，GitHub 附件 SHA-256 与本地一致。未重新安装服务或测试耳机。
+
+
+### 2026-12-16 · 一键安装与自包含启动器
+
+新增 Install.cmd、驱动安装后登录续装和服务检测。启动器及 WinUI 自带运行时。已构建两个程序，未在干净系统上实测管理员提示、重启续装和蓝牙接管。

@@ -405,15 +405,21 @@ internal static class Program
                 int err = Marshal.GetLastWin32Error();
                 if (err == ERROR_SERVICE_DOES_NOT_EXIST)
                 {
-                    uint answer = MessageBoxW(
-                        IntPtr.Zero,
-                        "未检测到 AirPodsBridgeService 服务。\r\n\r\n" +
-                        "请以管理员身份运行 scripts\\install-service.ps1 安装并注册该服务。\r\n\r\n" +
-                        "是否仍要打开 Sorapods 界面？\r\n" +
-                        "（选择“是”继续打开界面，选择“否”退出）",
-                        "Sorapods",
-                        MB_YESNO | MB_ICONWARNING);
-                    return answer == IDYES;
+                    if (MessageBoxW(IntPtr.Zero,
+                        "尚未安装蓝牙桥接服务。现在打开一键安装程序吗？安装可能暂时中断蓝牙连接。",
+                        "Sorapods", MB_YESNO | MB_ICONWARNING) == IDYES)
+                    {
+                        try
+                        {
+                            Process.Start(new ProcessStartInfo(Path.Combine(AppContext.BaseDirectory, "Install.cmd"))
+                            {
+                                UseShellExecute = true,
+                                WorkingDirectory = AppContext.BaseDirectory
+                            });
+                        }
+                        catch (Exception ex) { ShowMessage(ex.Message, "Sorapods", MB_OK | MB_ICONERROR); }
+                    }
+                    return false;
                 }
 
                 // 其它错误（如权限不足）：不阻塞，继续进入界面。

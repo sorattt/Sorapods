@@ -17,8 +17,9 @@
     <Nullable>enable</Nullable>
     <LangVersion>latest</LangVersion>
 
-    <!-- 框架依赖（self-contained 关闭）：单文件 exe，依赖已安装的 .NET 10 运行时。 -->
-    <SelfContained>false</SelfContained>
+    <!-- 单文件自包含启动器。 -->
+    <SelfContained>true</SelfContained>
+    <IncludeNativeLibrariesForSelfExtract>true</IncludeNativeLibrariesForSelfExtract>
 
     <!-- 复用现有 AirPods 图标，并默认以管理员权限启动（确保访问桥接管道与蓝牙服务无权限拦截）。 -->
     <ApplicationIcon>..\winui\Sorapods.WinUI\Assets\app.ico</ApplicationIcon>

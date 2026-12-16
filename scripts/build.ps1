@@ -153,7 +153,7 @@ try {
     Write-Step '构建 4/4：Sorapods Launcher (原生无黑框启动器, 单文件, win-x64)'
     $launcherTemp = Join-Path $env:TEMP ('sorapods-launcher-' + [guid]::NewGuid().ToString('N'))
     try {
-        & dotnet publish $LauncherProj -c Release -r win-x64 --self-contained false -p:PublishSingleFile=true -p:DebugType=None -p:DebugSymbols=false -o $launcherTemp
+        & dotnet publish $LauncherProj -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -p:DebugType=None -p:DebugSymbols=false -o $launcherTemp
         if ($LASTEXITCODE -ne 0) { Fail "dotnet publish (launcher) 失败，退出码 $LASTEXITCODE。" }
 
         $builtLauncher = Join-Path $launcherTemp 'Sorapods.exe'
